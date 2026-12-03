@@ -18,6 +18,7 @@
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
@@ -39,7 +40,8 @@ namespace mlir {
 namespace openshmem {
 namespace cir {
 void populateCIRToOpenSHMEMConversionPatterns(RewritePatternSet &patterns);
-}
+void populateCIRToOpenSHMEMScalarRMAPatterns(RewritePatternSet &patterns);
+} // namespace cir
 } // namespace openshmem
 } // namespace mlir
 
@@ -126,8 +128,13 @@ static const llvm::StringMap<OpenSHMEMAPICategory> openSHMEMAPIMap = {
     {"shmem_team_sync", OpenSHMEMAPICategory::Teams},
 
     // Contexts
-    {"shmem_ctx_create", OpenSHMEMAPICategory::Contexts},
-    {"shmem_ctx_destroy", OpenSHMEMAPICategory::Contexts},
+    // NOTE: shmem_ctx_create/destroy use an out-parameter calling convention
+    // (int shmem_ctx_create(long options, shmem_ctx_t *ctx)) that the dialect's
+    // result-valued CtxCreateOp does not model, so we do NOT intercept them —
+    // they pass through to libsma as ordinary external calls. The typed context
+    // RMA (shmem_ctx_*_get/put[_nbi]) IS converted (see RewriteRMA.cpp), which
+    // is
+    // what the aggregation/overlap work needs.
     {"shmem_team_create_ctx", OpenSHMEMAPICategory::Contexts},
 
     // Point-to-point synchronization
@@ -161,6 +168,11 @@ bool isOpenSHMEMAPICall(StringRef functionName) {
        functionName.contains("_collect")))
     return true;
 
+  // Single-word value-returning get: shmem_g / shmem_TYPE_g (e.g. bale's
+  // shmem_longlong_g). Lowered by ConvertGPattern to get-into-temp + load.
+  if (functionName.starts_with("shmem_") && functionName.ends_with("_g"))
+    return true;
+
   // Check for sized variants (e.g., shmem_put32, shmem_get64)
   if (functionName.starts_with("shmem_") &&
       (functionName.ends_with("8") || functionName.ends_with("16") ||
@@ -169,6 +181,14 @@ bool isOpenSHMEMAPICall(StringRef functionName) {
     return true;
 
   return false;
+}
+
+// shmem_TYPE_p / shmem_TYPE_g (scalar RMA). Only honoured when the
+// convert-cir-to-openshmem pass runs with scalar-rma-ops=true.
+bool isScalarRMACall(StringRef functionName) {
+  return functionName.starts_with("shmem_") &&
+         (functionName.ends_with("_p") || functionName.ends_with("_g")) &&
+         !functionName.contains("_ctx_");
 }
 
 OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
@@ -183,6 +203,8 @@ OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
     if (baseName.contains("_put"))
       return OpenSHMEMAPICategory::RMA;
     if (baseName.contains("_get"))
+      return OpenSHMEMAPICategory::RMA;
+    if (baseName.ends_with("_g")) // single-word value-returning get
       return OpenSHMEMAPICategory::RMA;
     if (baseName.contains("_atomic"))
       return OpenSHMEMAPICategory::Atomics;
@@ -225,6 +247,42 @@ struct ConvertCIRToOpenSHMEMPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *context = &getContext();
+    const bool scalarOps = scalarRmaOps;
+
+    // NVSHMEM front door: the device API is spelled nvshmem_<x>. Rename every
+    // declaration whose OpenSHMEM spelling shmem_<x> the recognizer knows (and
+    // all its uses) so the ordinary patterns apply, and record the prefix on
+    // the module so convert-openshmem-to-llvm emits nvshmem_<x> again. Names
+    // the recognizer does not know (nvshmemx_*, nvshmem_ptr, ...) are left
+    // untouched, exactly like any other foreign call.
+    {
+      SmallVector<::cir::FuncOp> toRename;
+      module.walk([&](::cir::FuncOp f) {
+        StringRef n = f.getSymName();
+        if (!n.starts_with("nvshmem_"))
+          return;
+        StringRef shmemName = n.drop_front(2); // "nvshmem_x" -> "shmem_x"
+        if (isOpenSHMEMAPICall(shmemName) ||
+            (scalarOps && isScalarRMACall(shmemName)))
+          toRename.push_back(f);
+      });
+      bool renamed = false;
+      for (::cir::FuncOp f : toRename) {
+        std::string shmemName = f.getSymName().drop_front(2).str();
+        if (module.lookupSymbol(shmemName))
+          continue; // both spellings present: leave the nvshmem_ one alone
+        auto newName = StringAttr::get(context, shmemName);
+        if (failed(SymbolTable::replaceAllSymbolUses(f, newName, module))) {
+          f.emitError("failed to rename NVSHMEM symbol ") << f.getSymName();
+          return signalPassFailure();
+        }
+        SymbolTable::setSymbolName(f, newName);
+        renamed = true;
+      }
+      if (renamed)
+        module->setAttr("openshmem.runtime_prefix",
+                        StringAttr::get(context, "nvshmem_"));
+    }
 
     // Set up conversion target - we want to convert cir.call ops to openshmem
     // ops
@@ -236,16 +294,21 @@ struct ConvertCIRToOpenSHMEMPass
     target.addLegalDialect<::cir::CIRDialect>();
 
     // Mark OpenSHMEM API calls as illegal to force conversion
-    target.addDynamicallyLegalOp<::cir::CallOp>([](::cir::CallOp callOp) {
-      auto callee = callOp.getCallee();
-      if (!callee)
-        return true;
-      return !isOpenSHMEMAPICall(callee.value());
-    });
+    target.addDynamicallyLegalOp<::cir::CallOp>(
+        [scalarOps](::cir::CallOp callOp) {
+          auto callee = callOp.getCallee();
+          if (!callee)
+            return true;
+          if (scalarOps && isScalarRMACall(callee.value()))
+            return false;
+          return !isOpenSHMEMAPICall(callee.value());
+        });
 
     // Set up rewrite patterns
     RewritePatternSet patterns(context);
     populateCIRToOpenSHMEMConversionPatterns(patterns);
+    if (scalarOps)
+      populateCIRToOpenSHMEMScalarRMAPatterns(patterns);
 
     // Apply the conversion
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
@@ -317,8 +380,9 @@ struct ConvertCIRToOpenSHMEMPass
     SmallVector<Operation *> toErase;
     module.walk([&](::cir::FuncOp funcOp) {
       auto funcName = funcOp.getSymName();
-      if (isOpenSHMEMAPICall(funcName) && funcOp.isPrivate() &&
-          funcOp.getBody().empty()) {
+      if ((isOpenSHMEMAPICall(funcName) ||
+           (scalarOps && isScalarRMACall(funcName))) &&
+          funcOp.isPrivate() && funcOp.getBody().empty()) {
         // This is an unused OpenSHMEM API declaration, mark for removal
         toErase.push_back(funcOp);
       }

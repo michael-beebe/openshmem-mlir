@@ -27,6 +27,9 @@ namespace cir {
 std::unique_ptr<Pass> createConvertCIRToOpenSHMEMPass();
 std::unique_ptr<Pass> createOpenSHMEMRecognitionPass();
 std::unique_ptr<Pass> createOpenSHMEMCIROptimizationPass();
+std::unique_ptr<Pass> createScalarToBulkPass();
+std::unique_ptr<Pass> createInspectorExecutorPass();
+std::unique_ptr<Pass> createDeferUpdatesPass();
 
 #define GEN_PASS_REGISTRATION
 #include "OpenSHMEMCIR/Passes.h.inc"

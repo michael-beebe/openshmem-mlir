@@ -1,5 +1,6 @@
 add_mlir_library(MLIROpenSHMEMCIRPasses
   Passes.cpp
+  ScalarToBulk.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${PROJECT_SOURCE_DIR}/cir/include/OpenSHMEMCIR
@@ -15,6 +16,7 @@ add_mlir_library(MLIROpenSHMEMCIRPasses
   MLIRTransforms
   MLIRFuncDialect
   MLIROpenSHMEMDialect
+  MLIRCIR
 )
 
 add_subdirectory(Rewriters)

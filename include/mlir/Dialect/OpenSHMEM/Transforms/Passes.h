@@ -14,10 +14,13 @@ namespace openshmem {
 // Passes
 //===----------------------------------------------------------------------===//
 
+std::unique_ptr<Pass> createInlineCommHelpersPass();
+std::unique_ptr<Pass> createNPesConstantPass();
 std::unique_ptr<Pass> createMessageAggregationPass();
 std::unique_ptr<Pass> createAtomicFusionPass();
+std::unique_ptr<Pass> createRemoteUpdateCombiningPass();
+std::unique_ptr<Pass> createSyncMinimizationPass();
 std::unique_ptr<Pass> createAsyncConversionPass();
-std::unique_ptr<Pass> createInjectNumPEsPass();
 std::unique_ptr<Pass> createOpenSHMEMNoOpPass();
 
 //===----------------------------------------------------------------------===//

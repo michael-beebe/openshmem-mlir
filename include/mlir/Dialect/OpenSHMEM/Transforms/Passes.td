@@ -8,3 +8,69 @@ def OpenSHMEMNoOpPass : Pass<"openshmem-noop", "ModuleOp"> {
   let constructor = "mlir::openshmem::createOpenSHMEMNoOpPass()";
 }
 
+def InlineCommHelpersPass : Pass<"openshmem-inline-comm-helpers", "ModuleOp"> {
+  let summary = "Inline small OpenSHMEM communication-wrapper functions";
+  let constructor = "mlir::openshmem::createInlineCommHelpersPass()";
+  let options = [
+    Option<"maxOps", "max-ops", "int64_t", "128",
+           "Maximum number of ops in a wrapper body eligible for inlining">
+  ];
+}
+
+def AtomicFusionPass : Pass<"openshmem-fuse-atomics", "ModuleOp"> {
+  let summary = "Fuse consecutive compatible atomic operations";
+  let constructor = "mlir::openshmem::createAtomicFusionPass()";
+  let dependentDialects = ["arith::ArithDialect", "openshmem::OpenSHMEMDialect"];
+}
+
+def RemoteUpdateCombiningPass : Pass<"openshmem-remote-update-combining", "ModuleOp"> {
+  let summary = "Combine redundant remote updates";
+  let constructor = "mlir::openshmem::createRemoteUpdateCombiningPass()";
+  let dependentDialects = ["arith::ArithDialect", "openshmem::OpenSHMEMDialect"];
+}
+
+def MessageAggregationPass : Pass<"openshmem-message-aggregation", "ModuleOp"> {
+  let summary = "Aggregate consecutive OpenSHMEM messages";
+  let constructor = "mlir::openshmem::createMessageAggregationPass()";
+  let options = [
+    Option<"enablePutAggregation", "enable-put", "bool", "true",
+           "Enable put aggregation">,
+    Option<"enableGetAggregation", "enable-get", "bool", "false",
+           "Enable get aggregation">,
+    Option<"minMessageSize", "min-size", "int64_t", "1024",
+           "Minimum message size">,
+    Option<"maxCoalescingDistance", "max-distance", "int64_t", "4096",
+           "Maximum coalescing distance">
+  ];
+  let dependentDialects = ["arith::ArithDialect", "openshmem::OpenSHMEMDialect"];
+}
+
+def SyncMinimizationPass : Pass<"openshmem-sync-minimization", "ModuleOp"> {
+  let summary = "Minimize barrier and quiet operations";
+  let constructor = "mlir::openshmem::createSyncMinimizationPass()";
+  let dependentDialects = ["arith::ArithDialect", "openshmem::OpenSHMEMDialect"];
+}
+
+def NPesConstantPass : Pass<"openshmem-npes-constant", "ModuleOp"> {
+  let summary = "Replace openshmem.n_pes queries with a compile-time constant";
+  let description = [{
+    Replaces every `openshmem.n_pes` operation with a constant equal to the
+    `num-pes` option. This is only valid when the program is always launched
+    with exactly that many PEs (a fixed job geometry). Making the PE count a
+    compile-time constant lets downstream LLVM passes constant-fold and
+    strength-reduce any arithmetic that divides or takes a remainder by the PE
+    count, replacing hardware integer divisions with shifts/multiplies.
+
+    The pass is a no-op when `num-pes` is left at its default of 0.
+  }];
+  let constructor = "mlir::openshmem::createNPesConstantPass()";
+  let dependentDialects = ["arith::ArithDialect"];
+  let options = [
+    Option<"numPes", "num-pes", "int64_t", "0",
+           "Compile-time number of PEs to substitute for openshmem.n_pes "
+           "(0 disables the pass)">
+  ];
+}
+
+
+
