@@ -37,8 +37,10 @@ keep example artifacts up to date.
 | `include/mlir/Dialect/OpenSHMEM` | Public headers and TableGen definitions for the dialect. |
 | `lib/Dialect/OpenSHMEM` | C++ dialect implementation, traits, and transformations. |
 | `lib/Conversion/OpenSHMEMToLLVM` | Conversion utilities and the `convert-openshmem-to-llvm` pass. |
+| `cir/` | ClangIR -> OpenSHMEM conversion (`convert-cir-to-openshmem`) and the CIR-level aggregation passes (`cir/lib/ScalarToBulk.cpp`). |
+| `runtime/` | Small runtime support libraries called by code from the bucketed inspector-executor and defer-updates passes. |
 | `llvm-project/` | Optional source/build tree for a local LLVM toolchain. |
-| `scripts/` | Build/test automation (`build_toolchain.sh`, `build_openshmem_mlir.sh`, `test_conversion.sh`, `test_end_to_end.sh` *experimental*, `format.sh`). |
+| `scripts/` | Build/test automation (`build_toolchain.sh`, `build_openshmem_mlir.sh`, `test_conversion.sh`, `test_passes.sh`, `test_end_to_end.sh` *experimental*, `format.sh`). |
 | `examples/` | Numbered artifacts showing each stage of the pipeline for `hello_shmem`. |
 | `test/` | Unit and integration suites that stress conversion pipelines. |
 | `openshmem-runtime/` | Sandia OpenSHMEM (SOS) runtime sources used for end-to-end runs. |
@@ -125,6 +127,60 @@ output snippets for easier comparison when developing new patterns.
 The `examples/` directory contains reference MLIR/LLVM snapshots for a
 `hello_shmem` program. Regenerate them by rerunning the conversion pipeline and
 copying refreshed artifacts into the directory.
+
+---
+
+## Compiling OpenSHMEM C Programs (ClangIR Route)
+
+`--convert-cir-to-openshmem` lifts the `shmem_*` calls of a ClangIR module
+(RMA incl. typed and single-element `shmem_TYPE_p/g`, context RMA, atomics,
+collectives, teams, synchronization) into OpenSHMEM dialect ops, so a C program
+can be optimized and lowered end to end:
+
+```bash
+clang -fclangir -emit-cir -I${SOS}/include app.c -o app.cir
+cir-opt --cir-goto-solver app.cir -o app.s.cir          # keep structured cir.for loops
+shmem-mlir-opt app.s.cir --allow-unregistered-dialect \
+  --convert-cir-to-openshmem \
+  --openshmem-inline-comm-helpers \
+  --openshmem-scalar-to-bulk \
+  --cir-flatten-cfg --cir-abi-lowering \
+  --convert-openshmem-to-llvm --cir-to-llvm --reconcile-unrealized-casts \
+  -o app.llvm.mlir
+mlir-translate --mlir-to-llvmir app.llvm.mlir -o app.ll
+llc -O3 -filetype=obj app.ll -o app.o && oshcc app.o -o app
+```
+
+Replace or extend `--openshmem-scalar-to-bulk` with any of the passes below.
+The loop-level passes run on structured `cir.for` loops, so they must come
+before `--cir-flatten-cfg`.
+
+## Communication Optimization Passes
+
+| Pass | What it does |
+| --- | --- |
+| `--openshmem-inline-comm-helpers` | Inlines small wrapper functions around OpenSHMEM RMA calls (ClangIR has no inliner interface), exposing the ops to the loop passes. |
+| `--openshmem-scalar-to-bulk` | Message aggregation for regular, affine access: per-element get/put in a counted loop becomes bulk transfers, strip-mined per PE for block-distributed (`n / L`, `n % L`) data. Options: `prove-independence` (proves read/write disjointness of rolling-buffer arrays), `assume-independent` (programmer assertion), `nonblocking-gather` (split-phase `get_nbi` + one `quiet`), `stack-bracket` (default on). |
+| `--openshmem-inspector-executor` | Irregular, data-dependent gather `A[B[i]]`. Default *Bulk* mirrors each PE's block; `pack=true` issues one non-blocking get per request; `bucket=true collective=true` does destination-bucketed request/reply aggregation through `runtime/shmemx_ie.c`. |
+| `--openshmem-defer-updates` | Non-fetching commutative remote updates (min/max/or/and/xor/add) inside an epoch closed by `quiet` + `barrier_all` are buffered per owner PE and applied at the epoch's closing sync (`runtime/shmemx_defer.c`). Requires the `aligned-epochs=true` assertion. |
+| `--openshmem-npes-constant=num-pes=N` | Replaces `openshmem.n_pes` with a compile-time constant. |
+| `--openshmem-fuse-atomics`, `--openshmem-message-aggregation`, `--openshmem-remote-update-combining`, `--openshmem-sync-minimization` | Dialect-level transforms on `openshmem` ops (fuse compatible atomics, merge adjacent contiguous puts/gets, combine redundant remote updates, remove redundant quiet/barrier). |
+
+All passes are conservative: a loop or epoch they cannot prove legal is left
+unchanged. Set `OPENSHMEM_STB_DEBUG=1` to print why the loop passes decline a
+loop. The two runtime files in `runtime/` are compiled with the OpenSHMEM
+compiler wrapper (or to LLVM bitcode) and linked with the transformed program
+when the bucketed inspector-executor or defer-updates passes fire.
+
+### Pass Tests
+
+```bash
+./scripts/test_passes.sh --toolchain incubator
+```
+
+Runs the dialect-level tests in `test/Dialect` and the C-source tests in
+`test/Transforms` (ClangIR -> `--convert-cir-to-openshmem` -> pass ->
+FileCheck), including negative tests that each pass must decline.
 
 ---
 
