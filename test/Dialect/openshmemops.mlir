@@ -1,7 +1,4 @@
-// RUN: mlir-opt %s | mlir-opt | FileCheck %s
-
-// CHECK-LABEL: func.func @openshmem_test() {
-// RUN: mlir-opt %s | mlir-opt | FileCheck %s
+// RUN: shmem-mlir-opt %s | shmem-mlir-opt | FileCheck %s
 
 // CHECK-LABEL: func.func @openshmem_setup_test() {
 func.func @openshmem_setup_test() -> () {
@@ -33,6 +30,7 @@ func.func @openshmem_region_test() -> () {
         
         // CHECK-NEXT: [[vnpes:%.*]] = openshmem.n_pes : i32
         %npes = openshmem.n_pes : i32
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -88,6 +86,7 @@ func.func @openshmem_teams_test() -> () {
         
         // CHECK: openshmem.team_destroy([[vyaxis_team]]) : !openshmem.team
         openshmem.team_destroy(%yaxis_team) : !openshmem.team
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -124,6 +123,7 @@ func.func @openshmem_contexts_test() -> () {
         
         // CHECK: openshmem.ctx_destroy([[vteam_ctx]]) : !openshmem.ctx
         openshmem.ctx_destroy(%team_ctx) : !openshmem.ctx
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -173,6 +173,7 @@ func.func @openshmem_memory_test() -> () {
         
         // CHECK: openshmem.free([[vmem2]]) : memref<?xi32, #openshmem.symmetric_memory>
         openshmem.free(%mem2) : memref<?xi32, #openshmem.symmetric_memory>
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -213,6 +214,7 @@ func.func @openshmem_sync_test() -> () {
         // Clean up
         // CHECK: openshmem.free([[vpsync]]) : memref<?xi64, #openshmem.symmetric_memory>
         openshmem.free(%psync) : memref<?xi64, #openshmem.symmetric_memory>
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -305,6 +307,7 @@ func.func @openshmem_pt2pt_sync_test() -> () {
         
         // CHECK: memref.dealloc [[vindices]] : memref<10xindex>
         memref.dealloc %indices : memref<10xindex>
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -425,6 +428,7 @@ func.func @openshmem_atomics_test() -> () {
         
         // CHECK: openshmem.free([[vsource]]) : memref<?xi32, #openshmem.symmetric_memory>
         openshmem.free(%source) : memref<?xi32, #openshmem.symmetric_memory>
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -544,6 +548,7 @@ func.func @openshmem_collectives_test() -> () {
         
         // CHECK: openshmem.free([[vdest]]) : memref<?xi32, #openshmem.symmetric_memory>
         openshmem.free(%dest) : memref<?xi32, #openshmem.symmetric_memory>
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
@@ -652,6 +657,7 @@ func.func @openshmem_rma_test() -> () {
         
         // CHECK: memref.dealloc [[vlocal_mem]] : memref<100xi32>
         memref.dealloc %local_mem : memref<100xi32>
+    // CHECK-NEXT: }
     }
     
     // CHECK-NEXT: return
