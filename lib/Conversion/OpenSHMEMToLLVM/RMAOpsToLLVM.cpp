@@ -74,6 +74,68 @@ struct PutOpLowering : public ConvertOpToLLVMPattern<openshmem::PutOp> {
 };
 
 //===----------------------------------------------------------------------===//
+// POp / GOp Lowering (typed scalar API: shmem_TYPE_p / shmem_TYPE_g)
+//===----------------------------------------------------------------------===//
+
+struct POpLowering : public ConvertOpToLLVMPattern<openshmem::POp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(openshmem::POp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+    Type elementType = getSymmetricMemRefElementType(op.getDest());
+    if (!elementType)
+      return failure();
+    Type valueType = getTypeConverter()->convertType(op.getValue().getType());
+    if (!valueType)
+      return failure();
+    // void shmem_float_p(float *dest, float value, int pe)
+    std::string funcName = getTypedFunctionName("p", elementType);
+    auto funcType = LLVM::LLVMFunctionType::get(
+        mlir::LLVM::LLVMVoidType::get(rewriter.getContext()),
+        {ptrType, valueType, rewriter.getI32Type()});
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
+    rewriter.create<LLVM::CallOp>(
+        loc, funcDecl,
+        ValueRange{adaptor.getDest(), adaptor.getValue(), adaptor.getPe()});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct GOpLowering : public ConvertOpToLLVMPattern<openshmem::GOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(openshmem::GOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+    Type elementType = getSymmetricMemRefElementType(op.getSource());
+    if (!elementType)
+      return failure();
+    Type resultType = getTypeConverter()->convertType(op.getValue().getType());
+    if (!resultType)
+      return failure();
+    // float shmem_float_g(const float *source, int pe)
+    std::string funcName = getTypedFunctionName("g", elementType);
+    auto funcType = LLVM::LLVMFunctionType::get(
+        resultType, {ptrType, rewriter.getI32Type()});
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
+    auto call = rewriter.create<LLVM::CallOp>(
+        loc, funcDecl, ValueRange{adaptor.getSource(), adaptor.getPe()});
+    rewriter.replaceOp(op, call.getResult());
+    return success();
+  }
+};
+
+//===----------------------------------------------------------------------===//
 // CtxPutOp Lowering (Typed - Context-aware)
 //===----------------------------------------------------------------------===//
 
@@ -517,6 +579,7 @@ void openshmem::populateRMAOpsToLLVMConversionPatterns(
   // Register conversion patterns for the simplified RMA op set. Sized and
   // single-element ops were removed from the dialect and therefore their
   // lowerings are not registered here.
+  patterns.add<POpLowering, GOpLowering>(converter);
   patterns.add<PutOpLowering, CtxPutOpLowering, PutNbiOpLowering,
                CtxPutNbiOpLowering, PutmemOpLowering, PutmemNbiOpLowering,
                GetOpLowering, CtxGetOpLowering, GetNbiOpLowering,

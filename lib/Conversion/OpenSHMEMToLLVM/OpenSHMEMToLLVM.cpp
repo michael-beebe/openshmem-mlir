@@ -17,6 +17,7 @@
 #include "SetupOpsToLLVM.h"
 #include "SyncOpsToLLVM.h"
 #include "TeamOpsToLLVM.h"
+#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
@@ -28,12 +29,14 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Target/LLVMIR/TypeToLLVM.h"
 #include "mlir/Transforms/DialectConversion.h"
+
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
 #include <memory>
@@ -79,13 +82,47 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
     // Configure conversion target
     target.addLegalDialect<LLVM::LLVMDialect>();
     target.addIllegalDialect<openshmem::OpenSHMEMDialect>();
+    target.addIllegalDialect<memref::MemRefDialect>();
+    // The OpenSHMEM passes (atomic fusion, npes-constant, ...) leave arith
+    // constants behind; lower them here so the CIR pipeline needs no extra
+    // stage.
+    target.addIllegalDialect<arith::ArithDialect>();
 
     // Populate conversion patterns
     openshmem::populateOpenSHMEMToLLVMConversionPatterns(converter, patterns);
+    arith::populateArithToLLVMConversionPatterns(converter, patterns);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))
-      signalPassFailure();
+      return signalPassFailure();
+
+    // Runtime spelling. The recognizer records "nvshmem_" on the module when
+    // the source used the NVSHMEM API; every runtime symbol the lowering just
+    // declared as shmem_<x> is renamed to <prefix><x> (nvshmem_float_p,
+    // nvshmem_put32, nvshmem_barrier_all, ...) together with its call sites.
+    auto prefix =
+        getOperation()->getAttrOfType<StringAttr>("openshmem.runtime_prefix");
+    if (!prefix || prefix.getValue() == "shmem_")
+      return;
+    ModuleOp module = getOperation();
+    SmallVector<LLVM::LLVMFuncOp> toRename;
+    module.walk([&](LLVM::LLVMFuncOp f) {
+      if (f.getName().starts_with("shmem_"))
+        toRename.push_back(f);
+    });
+    for (LLVM::LLVMFuncOp f : toRename) {
+      std::string newName =
+          (prefix.getValue() + f.getName().drop_front(6)).str();
+      auto newAttr = StringAttr::get(&getContext(), newName);
+      if (failed(SymbolTable::replaceAllSymbolUses(f, newAttr, module))) {
+        f.emitError("failed to rename runtime symbol to ") << newName;
+        return signalPassFailure();
+      }
+      if (module.lookupSymbol(newName))
+        f.erase(); // a declaration under the new name already exists
+      else
+        SymbolTable::setSymbolName(f, newAttr);
+    }
   }
 };
 
@@ -153,8 +190,43 @@ struct MemRefDeallocOpLowering
 void openshmem::populateOpenSHMEMToLLVMConversionPatterns(
     LLVMTypeConverter &converter, RewritePatternSet &patterns) {
 
+  // Add conversion for symmetric memory space attribute
+  converter.addTypeAttributeConversion(
+      [](Type type,
+         Attribute attr) -> TypeConverter::AttributeConversionResult {
+        if (llvm::isa<BaseMemRefType>(type) &&
+            llvm::isa<openshmem::SymmetricMemorySpaceAttr>(attr)) {
+          // Map symmetric memory space to address space 0 (default)
+          return IntegerAttr::get(IntegerType::get(type.getContext(), 64), 0);
+        }
+        return TypeConverter::AttributeConversionResult::na();
+      });
+
   // Add type conversions for OpenSHMEM types
   // Note: OpenSHMEM_Retval has been removed and replaced with I32
+
+  // Add source materialization to handle cases where we need to convert back to
+  // MemRef (e.g. from unrealized_conversion_cast)
+  converter.addSourceMaterialization([&](OpBuilder &builder,
+                                         MemRefType resultType,
+                                         ValueRange inputs,
+                                         Location loc) -> Value {
+    if (inputs.size() != 1)
+      return Value();
+    return builder.create<UnrealizedConversionCastOp>(loc, resultType, inputs)
+        .getResult(0);
+  });
+
+  // Add target materialization to handle cases where we need to convert from
+  // MemRef
+  converter.addTargetMaterialization([&](OpBuilder &builder, Type resultType,
+                                         ValueRange inputs, Location loc,
+                                         Type originalType) -> Value {
+    if (inputs.size() != 1)
+      return Value();
+    return builder.create<UnrealizedConversionCastOp>(loc, resultType, inputs)
+        .getResult(0);
+  });
 
   // Add conversion for memref types
   converter.addConversion([](MemRefType type) -> Type {
@@ -196,6 +268,9 @@ void openshmem::populateOpenSHMEMToLLVMConversionPatterns(
   populateAtomicOpsToLLVMConversionPatterns(converter, patterns);
   populateSyncOpsToLLVMConversionPatterns(converter, patterns);
   populatePt2ptSyncOpsToLLVMConversionPatterns(converter, patterns);
+
+  // Add standard MemRef to LLVM conversion patterns
+  mlir::populateFinalizeMemRefToLLVMConversionPatterns(converter, patterns);
 }
 
 //===----------------------------------------------------------------------===//

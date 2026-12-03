@@ -43,13 +43,6 @@ struct ConvertShmemMallocPattern : public OpRewritePattern<::cir::CallOp> {
 
     Value sizeArg = callOp.getArgOperands()[0];
 
-    // Convert size argument to index type using unrealized conversion cast
-    auto indexType = rewriter.getIndexType();
-    auto convertedSize = rewriter
-                             .create<UnrealizedConversionCastOp>(
-                                 callOp.getLoc(), indexType, sizeArg)
-                             .getResult(0);
-
     // Create symmetric memory space attribute
     auto symmetricMemSpace =
         openshmem::SymmetricMemorySpaceAttr::get(rewriter.getContext());
@@ -60,8 +53,21 @@ struct ConvertShmemMallocPattern : public OpRewritePattern<::cir::CallOp> {
         MemRefType::get({ShapedType::kDynamic}, elementType,
                         MemRefLayoutAttrInterface{}, symmetricMemSpace);
 
+    // openshmem.malloc requires a builtin UI64 (i64) size operand, but the
+    // argument coming from CIR is typed as !cir.int<u, 64>.  Insert an
+    // UnrealizedConversionCastOp to cross the dialect boundary.
+    auto i64Ty = rewriter.getIntegerType(64, /*isSigned=*/false);
+    Value castedSize = sizeArg;
+    if (sizeArg.getType() != i64Ty) {
+      castedSize = rewriter
+                       .create<UnrealizedConversionCastOp>(callOp.getLoc(),
+                                                           TypeRange{i64Ty},
+                                                           ValueRange{sizeArg})
+                       .getResult(0);
+    }
+
     auto mallocOp = rewriter.create<openshmem::MallocOp>(
-        callOp.getLoc(), memRefType, convertedSize);
+        callOp.getLoc(), memRefType, castedSize);
 
     // Cast the result back to a CIR pointer type to match the original return
     // type

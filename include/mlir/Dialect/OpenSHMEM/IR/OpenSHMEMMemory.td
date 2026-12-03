@@ -24,7 +24,8 @@ def OpenSHMEM_MallocOp : OpenSHMEM_Op<"malloc", []> {
     collective operation that must be called by all PEs.
 
     Arguments:
-    - size: Number of bytes to allocate
+    - size: Number of bytes to allocate (`index`, or `ui64` as produced by
+      --convert-cir-to-openshmem from a C `size_t`)
 
     Results:
     - ptr: Symmetric memory reference to the allocated memory
@@ -34,7 +35,7 @@ def OpenSHMEM_MallocOp : OpenSHMEM_Op<"malloc", []> {
     ```
   }];
 
-  let arguments = (ins Index:$size);
+  let arguments = (ins AnyTypeOf<[Index, UI64]>:$size);
   
   let results = (outs 
     MemRefOf<[AnyTypeOf<[I8, I16, I32, I64, F16, F32, F64, F128]>]>:$ptr

@@ -24,19 +24,77 @@ namespace mlir {
 namespace openshmem {
 namespace cir {
 
-// Helper function to create symmetric memref type
-static MemRefType createSymmetricMemRefType(MLIRContext *ctx) {
-  auto symmetricMemSpace = openshmem::SymmetricMemorySpaceAttr::get(ctx);
-  auto elementType = IntegerType::get(ctx, 8);
-  return MemRefType::get({ShapedType::kDynamic}, elementType,
-                         MemRefLayoutAttrInterface{}, symmetricMemSpace);
+// Extract the MLIR element type from a CIR pointer operand.
+// e.g. !cir.ptr<!s64i> → i64,  !cir.ptr<!s32i> → i32
+// Falls back to i32 for opaque / unsupported pointees.
+static Type getAtomicElementType(Value ptrVal, MLIRContext *ctx) {
+  if (auto cirPtr = mlir::dyn_cast<::cir::PointerType>(ptrVal.getType())) {
+    Type pointee = cirPtr.getPointee();
+    if (auto intTy = mlir::dyn_cast<::cir::IntType>(pointee))
+      return IntegerType::get(ctx, intTy.getWidth());
+    if (pointee.isF32() || pointee.isF64())
+      return pointee;
+    if (mlir::isa<::cir::LongDoubleType>(pointee))
+      return Float80Type::get(ctx);
+  }
+  return IntegerType::get(ctx, 32); // safe default
 }
 
-// Helper functions for type conversion
+// Derive the symmetric memref element type from the CIR pointer's pointee so
+// that AtomicOpsToLLVM.cpp generates the correct typed function name
+// (e.g. memref<?xi32> → shmem_int_*, memref<?xi64> → shmem_long_*).
 static Value convertPtrToMemRef(OpBuilder &builder, Location loc, Value ptr) {
-  auto memRefType = createSymmetricMemRefType(builder.getContext());
+  auto *ctx = builder.getContext();
+  auto symmetricMemSpace = openshmem::SymmetricMemorySpaceAttr::get(ctx);
+  Type elementType = getAtomicElementType(ptr, ctx);
+  auto memRefType =
+      MemRefType::get({ShapedType::kDynamic}, elementType,
+                      MemRefLayoutAttrInterface{}, symmetricMemSpace);
   return builder.create<UnrealizedConversionCastOp>(loc, memRefType, ptr)
       .getResult(0);
+}
+
+// Returns true if `callee` is a generic or typed variant of `opName`
+// for non-context atomics.
+// e.g. opName="atomic_fetch_add" matches "shmem_atomic_fetch_add",
+// "shmem_int_atomic_fetch_add", "shmem_long_atomic_fetch_add", etc.
+// but NOT the ctx variants.
+static bool matchesTypedAtomic(StringRef callee, StringRef opName) {
+  return callee.starts_with("shmem_") &&
+         callee.ends_with(("_" + opName).str()) && !callee.contains("_ctx_");
+}
+
+// Same as above but for context-aware atomics ("shmem_ctx_…").
+static bool matchesTypedCtxAtomic(StringRef callee, StringRef opName) {
+  return callee.starts_with("shmem_ctx_") &&
+         callee.ends_with(("_" + opName).str());
+}
+
+// Replace `op` with `newResult`, inserting an explicit
+// UnrealizedConversionCastOp if the types differ.  Using an explicit cast
+// prevents applyPartialConversion from auto-inserting a "source
+// materialization" that it will then refuse to leave alive at the end of the
+// conversion pass.
+static void replaceWithBridgeCast(::cir::CallOp op, Value newResult,
+                                  PatternRewriter &rewriter) {
+  if (op.getResult().use_empty()) {
+    rewriter.eraseOp(op);
+    return;
+  }
+  Type origType = op.getResult().getType();
+  if (newResult.getType() == origType) {
+    rewriter.replaceOp(op, newResult);
+  } else {
+    // Bridge: newResult (e.g. i64) → origType (e.g. !cir.int<s,64>).
+    // This is a user-created op, not a framework materialization, so it
+    // survives the pass and is later resolved by reconcile-unrealized-casts
+    // once the downstream cir.store is lowered by the CIR->LLVM pass.
+    Value bridged = rewriter
+                        .create<UnrealizedConversionCastOp>(op.getLoc(),
+                                                            origType, newResult)
+                        .getResult(0);
+    rewriter.replaceOp(op, bridged);
+  }
 }
 
 static Value convertToI32(OpBuilder &builder, Location loc, Value value) {
@@ -61,50 +119,50 @@ static Value convertToAnyType(OpBuilder &builder, Location loc, Value value,
 // Basic Atomic Operations (Non-Context)
 //===----------------------------------------------------------------------===//
 
-// shmem_atomic_fetch
+// shmem_atomic_fetch  (generic + typed: shmem_int_atomic_fetch,
+// shmem_long_atomic_fetch, …)
 struct ConvertAtomicFetchPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_fetch")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_fetch"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 2)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto source = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[1]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicFetchOp>(
-        op.getLoc(), rewriter.getI32Type(), source, pe);
+        op.getLoc(), elemTy, source, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_set
+// shmem_atomic_set  (generic + typed variants)
 struct ConvertAtomicSetPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_set")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_set"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     rewriter.replaceOpWithNewOp<mlir::openshmem::AtomicSetOp>(op, dest, value,
@@ -113,7 +171,8 @@ struct ConvertAtomicSetPattern : public OpRewritePattern<::cir::CallOp> {
   }
 };
 
-// shmem_atomic_compare_swap
+// shmem_atomic_compare_swap  (generic + typed: shmem_long_atomic_compare_swap,
+// …)
 struct ConvertAtomicCompareSwapPattern
     : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
@@ -121,97 +180,88 @@ struct ConvertAtomicCompareSwapPattern
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
     if (!op.getCallee() ||
-        op.getCallee().value() != "shmem_atomic_compare_swap")
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_compare_swap"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 4)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto cond = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                 rewriter.getI32Type());
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[2],
-                                  rewriter.getI32Type());
+    auto cond = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[2], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[3]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicCompareSwapOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, cond, value, pe);
+        op.getLoc(), elemTy, dest, cond, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_swap
+// shmem_atomic_swap  (generic + typed variants)
 struct ConvertAtomicSwapPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_swap")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_swap"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicSwapOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, value, pe);
+        op.getLoc(), elemTy, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_fetch_inc
+// shmem_atomic_fetch_inc  (generic + typed variants)
 struct ConvertAtomicFetchIncPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_fetch_inc")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_fetch_inc"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 2)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[1]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicFetchIncOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, pe);
+        op.getLoc(), elemTy, dest, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_inc
+// shmem_atomic_inc  (generic + typed variants)
 struct ConvertAtomicIncPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_inc")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_inc"))
       return failure();
 
     auto operands = op.getOperands();
@@ -226,52 +276,51 @@ struct ConvertAtomicIncPattern : public OpRewritePattern<::cir::CallOp> {
   }
 };
 
-// shmem_atomic_fetch_add
+// shmem_atomic_fetch_add  (generic + typed: shmem_int_atomic_fetch_add,
+//                          shmem_long_atomic_fetch_add, …)
 struct ConvertAtomicFetchAddPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_fetch_add")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_fetch_add"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicFetchAddOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, value, pe);
+        op.getLoc(), elemTy, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_add
+// shmem_atomic_add  (generic + typed variants)
 struct ConvertAtomicAddPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_add")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_add"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     rewriter.replaceOpWithNewOp<mlir::openshmem::AtomicAddOp>(op, dest, value,
@@ -280,82 +329,77 @@ struct ConvertAtomicAddPattern : public OpRewritePattern<::cir::CallOp> {
   }
 };
 
-// shmem_atomic_fetch_and
+// shmem_atomic_fetch_and  (generic + typed variants)
 struct ConvertAtomicFetchAndPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_fetch_and")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_fetch_and"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicFetchAndOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, value, pe);
+        op.getLoc(), elemTy, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_fetch_or
+// shmem_atomic_fetch_or  (generic + typed variants)
 struct ConvertAtomicFetchOrPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_fetch_or")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_fetch_or"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicFetchOrOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, value, pe);
+        op.getLoc(), elemTy, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_or
+// shmem_atomic_or  (generic + typed variants)
 struct ConvertAtomicOrPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_or")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_or"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     rewriter.replaceOpWithNewOp<mlir::openshmem::AtomicOrOp>(op, dest, value,
@@ -364,52 +408,50 @@ struct ConvertAtomicOrPattern : public OpRewritePattern<::cir::CallOp> {
   }
 };
 
-// shmem_atomic_fetch_xor
+// shmem_atomic_fetch_xor  (generic + typed variants)
 struct ConvertAtomicFetchXorPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_fetch_xor")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_fetch_xor"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     auto newOp = rewriter.create<mlir::openshmem::AtomicFetchXorOp>(
-        op.getLoc(), rewriter.getI32Type(), dest, value, pe);
+        op.getLoc(), elemTy, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
 
-// shmem_atomic_xor
+// shmem_atomic_xor  (generic + typed variants)
 struct ConvertAtomicXorPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern<::cir::CallOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getCallee() || op.getCallee().value() != "shmem_atomic_xor")
+    if (!op.getCallee() ||
+        !matchesTypedAtomic(op.getCallee().value(), "atomic_xor"))
       return failure();
 
     auto operands = op.getOperands();
     if (operands.size() != 3)
       return failure();
 
+    Type elemTy = getAtomicElementType(operands[0], rewriter.getContext());
     auto dest = convertPtrToMemRef(rewriter, op.getLoc(), operands[0]);
-    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1],
-                                  rewriter.getI32Type());
+    auto value = convertToAnyType(rewriter, op.getLoc(), operands[1], elemTy);
     auto pe = convertToI32(rewriter, op.getLoc(), operands[2]);
 
     rewriter.replaceOpWithNewOp<mlir::openshmem::AtomicXorOp>(op, dest, value,
@@ -442,11 +484,7 @@ struct ConvertCtxAtomicFetchPattern : public OpRewritePattern<::cir::CallOp> {
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicFetchOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, source, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -502,11 +540,7 @@ struct ConvertCtxAtomicCompareSwapPattern
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicCompareSwapOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, cond, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -533,11 +567,7 @@ struct ConvertCtxAtomicSwapPattern : public OpRewritePattern<::cir::CallOp> {
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicSwapOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -564,11 +594,7 @@ struct ConvertCtxAtomicFetchIncPattern
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicFetchIncOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -620,11 +646,7 @@ struct ConvertCtxAtomicFetchAddPattern
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicFetchAddOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -678,11 +700,7 @@ struct ConvertCtxAtomicFetchAndPattern
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicFetchAndOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -710,11 +728,7 @@ struct ConvertCtxAtomicFetchOrPattern : public OpRewritePattern<::cir::CallOp> {
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicFetchOrOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };
@@ -768,11 +782,7 @@ struct ConvertCtxAtomicFetchXorPattern
     auto newOp = rewriter.create<mlir::openshmem::CtxAtomicFetchXorOp>(
         op.getLoc(), rewriter.getI32Type(), ctx, dest, value, pe);
 
-    if (!op.getResult().use_empty()) {
-      rewriter.replaceOp(op, newOp.getResult());
-    } else {
-      rewriter.eraseOp(op);
-    }
+    replaceWithBridgeCast(op, newOp.getResult(), rewriter);
     return success();
   }
 };

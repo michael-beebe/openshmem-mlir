@@ -280,4 +280,52 @@ def OpenSHMEM_GetmemNbiOp : OpenSHMEM_Op<"getmem_nbi", []> {
 //   concrete C API (put8/put32/... or shmem_p/shmem_g) as needed.
 //===----------------------------------------------------------------------===//
 
+
+//===----------------------------------------------------------------------===//
+// Scalar (single-element) RMA Ops: shmem_TYPE_p / shmem_TYPE_g
+//
+// Kept distinct from put/get with nelems == 1 on purpose: on GPU runtimes
+// (NVSHMEM) the typed scalar API is a single direct load/store, while the
+// one-element bulk path is the general byte-copy routine (2x the instructions
+// and a local-memory temporary).
+//===----------------------------------------------------------------------===//
+
+def OpenSHMEM_POp : OpenSHMEM_Op<"p", []> {
+  let summary = "Scalar put of one element to a remote PE";
+  let description = [{
+    Writes a single value of type T to the symmetric address `dest` on PE `pe`.
+    Signature (conceptual):
+    ```c
+    void shmem_TYPE_p(TYPE *dest, TYPE value, int pe);
+    ```
+  }];
+  let arguments = (ins
+    SymmetricMemRef:$dest,
+    AnyType:$value,
+    I32:$pe
+  );
+  let assemblyFormat = "`(` $dest `,` $value `,` $pe `)` "
+                       "attr-dict `:` "
+                       "type($dest) `,` type($value) `,` type($pe)";
+}
+
+def OpenSHMEM_GOp : OpenSHMEM_Op<"g", []> {
+  let summary = "Scalar get of one element from a remote PE";
+  let description = [{
+    Reads a single value of type T from the symmetric address `source` on PE `pe`.
+    Signature (conceptual):
+    ```c
+    TYPE shmem_TYPE_g(const TYPE *source, int pe);
+    ```
+  }];
+  let arguments = (ins
+    SymmetricMemRef:$source,
+    I32:$pe
+  );
+  let results = (outs AnyType:$value);
+  let assemblyFormat = "`(` $source `,` $pe `)` "
+                       "attr-dict `:` "
+                       "type($source) `,` type($pe) `->` type($value)";
+}
+
 #endif // MLIR_DIALECT_OPENSHMEM_IR_OPENSHMEMRMAOPS_TD
