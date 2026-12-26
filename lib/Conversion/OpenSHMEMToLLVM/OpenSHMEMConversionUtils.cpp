@@ -126,6 +126,7 @@ std::string getSizedFunctionName(StringRef baseName, Type elementType) {
 }
 
 std::string getRMASizedFunctionName(StringRef baseName, Type elementType) {
+  bool isNbi = baseName.consume_back("_nbi");
   std::string funcName = "shmem_";
 
   // Map MLIR types to OpenSHMEM RMA sized function names
@@ -149,9 +150,10 @@ std::string getRMASizedFunctionName(StringRef baseName, Type elementType) {
   } else {
     // For unsupported types, fall back to generic name
     funcName = "shmem_" + baseName.str();
-    return funcName;
   }
 
+  if (isNbi)
+    funcName += "_nbi";
   return funcName;
 }
 
