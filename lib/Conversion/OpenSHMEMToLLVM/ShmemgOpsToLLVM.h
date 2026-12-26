@@ -1,13 +1,23 @@
 #ifndef MLIR_LIB_CONVERSION_OPENSHMEMTOLLVM_SHMEMGOPSTOLLVM_H
 #define MLIR_LIB_CONVERSION_OPENSHMEMTOLLVM_SHMEMGOPSTOLLVM_H
 
+#include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/SmallPtrSet.h"
+
 namespace mlir {
 class RewritePatternSet;
-class SymbolUserMap;
 
 namespace openshmem {
+struct ShmemgCallInfo {
+  explicit ShmemgCallInfo(Operation *scope);
+
+  SymbolTableCollection tables;
+  SymbolUserMap users;
+  llvm::SmallPtrSet<Operation *, 4> controlled;
+};
+
 void populateShmemgToLLVMConversionPatterns(RewritePatternSet &patterns,
-                                           const SymbolUserMap *users = nullptr);
+                                           const ShmemgCallInfo *info = nullptr);
 } // namespace openshmem
 } // namespace mlir
 

@@ -46,5 +46,19 @@ func.func @helper() attributes {openshmem.device} {
   return
 }
 
+// CHECK: define void @controlled() #[[CONV]]
+// CHECK: %[[ENTRY:[0-9]+]] = call token @llvm.experimental.convergence.entry()
+// CHECK: %[[LOOP:[0-9]+]] = call token @llvm.experimental.convergence.loop() [ "convergencectrl"(token %[[ENTRY]]) ]
+// CHECK: call void @leaf() #[[CONV]] [ "convergencectrl"(token %[[LOOP]]) ]
+llvm.func @controlled() attributes {convergent, openshmem.device} {
+  %entry = llvm.call_intrinsic "llvm.experimental.convergence.entry"() : () -> !llvm.token
+  llvm.br ^body
+^body:
+  %loop = llvm.call_intrinsic "llvm.experimental.convergence.loop"()
+      ["convergencectrl"(%entry : !llvm.token)] : () -> !llvm.token
+  llvm.call @leaf() ["convergencectrl"(%loop : !llvm.token)] {convergent} : () -> ()
+  llvm.return
+}
+
 // CHECK: attributes #[[CONV]] = { convergent }
 // CHECK: attributes #[[LEAF]] = { convergent noinline }

@@ -94,3 +94,24 @@ llvm.func @missing_extension(%p: !llvm.ptr, %pe: i32) attributes {openshmem.devi
   %r = openshmem.shmemg.g(%p, %pe) {kind = "uchar"} : (!llvm.ptr, i32) -> i8
   llvm.return
 }
+// -----
+llvm.func @controlled() attributes {openshmem.device} {
+  %t = llvm.call_intrinsic "llvm.experimental.convergence.anchor"() : () -> !llvm.token
+  // expected-error@+2 {{cannot introduce an uncontrolled convergent call}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}
+// -----
+llvm.func @llvm.experimental.convergence.entry() -> !llvm.token attributes {convergent}
+llvm.func @controlled_caller() attributes {convergent, openshmem.device} {
+  %t = llvm.call @llvm.experimental.convergence.entry() : () -> !llvm.token
+  // expected-error@+1 {{requires a convergencectrl operand bundle}}
+  llvm.call @helper() : () -> ()
+  llvm.return
+}
+llvm.func @helper() attributes {openshmem.device} {
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}

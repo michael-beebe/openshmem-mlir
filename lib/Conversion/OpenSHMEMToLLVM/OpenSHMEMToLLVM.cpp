@@ -91,10 +91,9 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
 
     // Existing direct calls survive this pass. Index them once, before any
     // runtime declarations and calls are inserted.
-    SymbolTableCollection tables;
-    const SymbolUserMap users(tables, getOperation());
+    const ShmemgCallInfo info(getOperation());
     populateCommonPatterns(converter, patterns);
-    populateShmemgToLLVMConversionPatterns(patterns, &users);
+    populateShmemgToLLVMConversionPatterns(patterns, &info);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))
