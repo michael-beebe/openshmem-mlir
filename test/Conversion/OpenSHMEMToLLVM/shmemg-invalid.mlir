@@ -115,3 +115,21 @@ llvm.func @helper() attributes {openshmem.device} {
   openshmem.shmemg.quiet() : () -> ()
   llvm.return
 }
+// -----
+llvm.func @shmemg_free(!llvm.ptr) attributes {convergent}
+llvm.func @host(%p: !llvm.ptr) {
+  %t = llvm.call_intrinsic "llvm.experimental.convergence.anchor"() : () -> !llvm.token
+  // expected-error@+2 {{incompatible declaration for @shmemg_free}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.free'}}
+  openshmem.shmemg.free(%p) : (!llvm.ptr) -> ()
+  llvm.return
+}
+// -----
+llvm.func @shmemg_free(!llvm.ptr) attributes {passthrough = ["nounwind", "convergent"]}
+llvm.func @host(%p: !llvm.ptr) {
+  %t = llvm.call_intrinsic "llvm.experimental.convergence.anchor"() : () -> !llvm.token
+  // expected-error@+2 {{incompatible declaration for @shmemg_free}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.free'}}
+  openshmem.shmemg.free(%p) : (!llvm.ptr) -> ()
+  llvm.return
+}

@@ -40,15 +40,17 @@ bool isRuntimeDeclaration(LLVM::LLVMFuncOp func, bool host) {
          !(host && func->hasAttr("openshmem.device"));
 }
 
-// Passthrough can also encode memory restrictions (e.g. readnone) that
-// would let LLVM remove or reorder communication.
-bool hasCompatiblePassthrough(LLVM::LLVMFuncOp func) {
+bool hasCompatibleFunctionAttrs(LLVM::LLVMFuncOp func, bool host) {
+  // LLVM direct calls inherit convergence from either declaration encoding.
+  if (func.getMemoryEffectsAttr() || func.getWillReturnAttr() ||
+      (host && func.getConvergentAttr()))
+    return false;
   auto attrs = func.getPassthroughAttr();
   if (!attrs)
     return true;
-  return llvm::all_of(attrs, [](Attribute attr) {
+  return llvm::all_of(attrs, [host](Attribute attr) {
     auto name = dyn_cast<StringAttr>(attr);
-    return name && (name == "nounwind" || name == "convergent" ||
+    return name && (name == "nounwind" || (!host && name == "convergent") ||
                     name == "noduplicate" || name == "noinline" ||
                     name == "cold" || name == "hot");
   });
@@ -171,8 +173,7 @@ struct ShmemgLowering : ConversionPattern {
       if (!isRuntimeDeclaration(func, host) || func.getFunctionType() != type ||
           !compatibleAttrs(func.getArgAttrsAttr(), args) ||
           !compatibleAttrs(func.getResAttrsAttr(), results) ||
-          func.getMemoryEffectsAttr() || func.getWillReturnAttr() ||
-          !hasCompatiblePassthrough(func))
+          !hasCompatibleFunctionAttrs(func, host))
         return op->emitOpError("incompatible declaration for @") << name
                << "; expected external C ABI declaration " << type;
     } else {
