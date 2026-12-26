@@ -82,6 +82,11 @@ struct TeamCreateCtxOpLowering
         loc, i32Type, rewriter.getI32IntegerAttr(1));
     Value ctxPtr = rewriter.create<LLVM::AllocaOp>(loc, ptrType, ptrType, one);
 
+    // Unlike shmem_ctx_create, SOS forwards OFI initialization failures
+    // without setting *ctx. Seed the slot with SOS's SHMEM_CTX_INVALID.
+    Value invalid = rewriter.create<LLVM::ZeroOp>(loc, ptrType);
+    rewriter.create<LLVM::StoreOp>(loc, invalid, ctxPtr);
+
     // Call the function
     auto callOp = rewriter.create<LLVM::CallOp>(
         loc, funcDecl,

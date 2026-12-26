@@ -27,27 +27,65 @@ namespace mlir {
 namespace openshmem {
 namespace cir {
 
-/// Pattern to convert shmem_ctx_create() to openshmem.ctx_create
+static bool isHandle(Type type) {
+  auto ptr = dyn_cast<::cir::PointerType>(type);
+  return ptr && !ptr.getAddrSpace();
+}
+
+static Value castValue(PatternRewriter &rewriter, Location loc, Type type,
+                       Value value) {
+  return rewriter.create<UnrealizedConversionCastOp>(loc, type, value)
+      .getResult(0);
+}
+
+/// Both C entry points return only the status and write the handle through
+/// their last argument. The dialect returns (ctx, status) instead.
 struct ConvertCtxCreatePattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(::cir::CallOp callOp,
                                 PatternRewriter &rewriter) const override {
     auto callee = callOp.getCallee();
-    if (!callee || callee.value() != "shmem_ctx_create")
+    if (!callee)
+      return failure();
+    bool withTeam = *callee == "shmem_team_create_ctx";
+    if (!withTeam && *callee != "shmem_ctx_create")
       return failure();
 
-    if (callOp.getArgOperands().size() != 1)
+    auto args = callOp.getArgOperands();
+    if (args.size() != (withTeam ? 3u : 2u) || callOp->getNumResults() != 1)
       return failure();
 
-    Value options = callOp.getArgOperands()[0];
-    auto ctxType = rewriter.getType<::mlir::openshmem::CtxType>();
-    auto i32Type = rewriter.getI32Type();
+    Value options = args[withTeam ? 1 : 0];
+    Value out = args.back();
+    auto outType = dyn_cast<::cir::PointerType>(out.getType());
+    Type statusType = callOp.getResultTypes().front();
+    if (options.getType() != rewriter.getType<::cir::IntType>(64, true) ||
+        statusType != rewriter.getType<::cir::IntType>(32, true))
+      return rewriter.notifyMatchFailure(callOp, "expected i64 long and i32 int");
+    if (!outType || outType.getAddrSpace() || !isHandle(outType.getPointee()) ||
+        (withTeam && !isHandle(args.front().getType())))
+      return rewriter.notifyMatchFailure(callOp, "expected pointer handles");
 
-    auto res = rewriter.create<openshmem::CtxCreateOp>(
-        callOp.getLoc(), ArrayRef<Type>{ctxType, i32Type}, ValueRange{options});
+    Location loc = callOp.getLoc();
+    options = castValue(rewriter, loc, rewriter.getI64Type(), options);
+    auto ctxType = rewriter.getType<CtxType>();
+    auto i32 = rewriter.getI32Type();
+    Operation *create;
+    if (withTeam) {
+      Value team =
+          castValue(rewriter, loc, rewriter.getType<TeamType>(), args.front());
+      create = rewriter.create<TeamCreateCtxOp>(loc, ctxType, i32, team, options);
+    } else {
+      create = rewriter.create<CtxCreateOp>(loc, ctxType, i32, options);
+    }
 
-    rewriter.replaceOp(callOp, res.getResults());
+    // Preserve the runtime's SHMEM_CTX_INVALID output on failure, too.
+    Value ctx =
+        castValue(rewriter, loc, outType.getPointee(), create->getResult(0));
+    rewriter.create<::cir::StoreOp>(loc, ctx, out);
+    Value status = castValue(rewriter, loc, statusType, create->getResult(1));
+    rewriter.replaceOp(callOp, status);
     return success();
   }
 };
@@ -62,39 +100,16 @@ struct ConvertCtxDestroyPattern : public OpRewritePattern<::cir::CallOp> {
     if (!callee || callee.value() != "shmem_ctx_destroy")
       return failure();
 
-    if (callOp.getArgOperands().size() != 1)
+    if (callOp.getArgOperands().size() != 1 || callOp->getNumResults() != 0)
       return failure();
 
     Value ctx = callOp.getArgOperands()[0];
+    if (isHandle(ctx.getType()))
+      ctx = castValue(rewriter, callOp.getLoc(), rewriter.getType<CtxType>(),
+                      ctx);
+    else if (!isa<CtxType>(ctx.getType()))
+      return failure();
     rewriter.replaceOpWithNewOp<openshmem::CtxDestroyOp>(callOp, ctx);
-    return success();
-  }
-};
-
-/// Pattern to convert shmem_team_create_ctx() to openshmem.team_create_ctx
-struct ConvertTeamCreateCtxPattern : public OpRewritePattern<::cir::CallOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(::cir::CallOp callOp,
-                                PatternRewriter &rewriter) const override {
-    auto callee = callOp.getCallee();
-    if (!callee || callee.value() != "shmem_team_create_ctx")
-      return failure();
-
-    if (callOp.getArgOperands().size() != 2)
-      return failure();
-
-    Value team = callOp.getArgOperands()[0];
-    Value options = callOp.getArgOperands()[1];
-
-    auto ctxType = rewriter.getType<::mlir::openshmem::CtxType>();
-    auto i32Type = rewriter.getI32Type();
-
-    auto res = rewriter.create<openshmem::TeamCreateCtxOp>(
-        callOp.getLoc(), ArrayRef<Type>{ctxType, i32Type},
-        ValueRange{team, options});
-
-    rewriter.replaceOp(callOp, res.getResults());
     return success();
   }
 };
@@ -127,8 +142,7 @@ struct ConvertCtxGetTeamPattern : public OpRewritePattern<::cir::CallOp> {
 // Pattern registration for context patterns
 void populateCIRToOpenSHMEMContextPatterns(RewritePatternSet &patterns) {
   patterns.add<ConvertCtxCreatePattern, ConvertCtxDestroyPattern,
-               ConvertTeamCreateCtxPattern, ConvertCtxGetTeamPattern>(
-      patterns.getContext());
+               ConvertCtxGetTeamPattern>(patterns.getContext());
 }
 
 } // namespace cir
