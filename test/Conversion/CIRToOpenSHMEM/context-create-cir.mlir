@@ -12,11 +12,12 @@ module {
 
   // CHECK-LABEL: cir.func @create(
   // CHECK-SAME: [[OUT:%[^:]+]]: {{[^,]+}}, [[TEAM:%[^:]+]]:
-  cir.func @create(%out: !out, %team: !handle, %useTeam: !cir.bool) -> !s32i {
-    %options = cir.const #cir.int<0> : !s64i
+  // CHECK-SAME: [[OPTIONS:%[^:]+]]: !s64i
+  cir.func @create(%out: !out, %team: !handle, %options: !s64i, %useTeam: !cir.bool) -> !s32i {
     cir.brcond %useTeam ^on_team, ^plain
   ^plain:
-    // CHECK: openshmem.ctx_create({{.*}}) : i64 -> !openshmem.ctx, i32
+    // CHECK: [[OPT:%.*]] = builtin.unrealized_conversion_cast [[OPTIONS]] : !s64i to i64
+    // CHECK: openshmem.ctx_create([[OPT]]) : i64 -> !openshmem.ctx, i32
     // CHECK: [[CTX:%.*]] = builtin.unrealized_conversion_cast {{.*}} : !openshmem.ctx to
     // CHECK: cir.store [[CTX]], [[OUT]]
     // CHECK: [[RC:%.*]] = builtin.unrealized_conversion_cast {{.*}} : i32 to !s32i
@@ -24,8 +25,9 @@ module {
     %rc = cir.call @shmem_ctx_create(%options, %out) : (!s64i, !out) -> !s32i
     cir.br ^check(%rc : !s32i)
   ^on_team:
-    // CHECK: [[T:%.*]] = builtin.unrealized_conversion_cast [[TEAM]] : {{.*}} to !openshmem.team
-    // CHECK: openshmem.team_create_ctx([[T]], {{.*}}) : !openshmem.team, i64 -> !openshmem.ctx, i32
+    // CHECK-DAG: [[OPT:%.*]] = builtin.unrealized_conversion_cast [[OPTIONS]] : !s64i to i64
+    // CHECK-DAG: [[T:%.*]] = builtin.unrealized_conversion_cast [[TEAM]] : {{.*}} to !openshmem.team
+    // CHECK: openshmem.team_create_ctx([[T]], [[OPT]]) : !openshmem.team, i64 -> !openshmem.ctx, i32
     // CHECK: [[CTX:%.*]] = builtin.unrealized_conversion_cast {{.*}} : !openshmem.ctx to
     // CHECK: cir.store [[CTX]], [[OUT]]
     // CHECK: [[RC:%.*]] = builtin.unrealized_conversion_cast {{.*}} : i32 to !s32i
