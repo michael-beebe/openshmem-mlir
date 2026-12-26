@@ -1,5 +1,6 @@
 add_mlir_conversion_library(MLIROpenSHMEMToLLVM
   OpenSHMEMToLLVM.cpp
+  ShmemgOpsToLLVM.cpp
   OpenSHMEMConversionUtils.cpp
   SetupOpsToLLVM.cpp
   MemoryOpsToLLVM.cpp

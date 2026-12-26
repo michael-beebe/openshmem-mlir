@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
+#include "mlir/Dialect/OpenSHMEM/IR/ShmemgOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -24,6 +25,11 @@ using namespace mlir::openshmem;
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEMDialect.cpp.inc"
 
 void OpenSHMEMDialect::initialize() {
+  addOperations<
+#define GET_OP_LIST
+#include "mlir/Dialect/OpenSHMEM/IR/ShmemgOps.cpp.inc"
+      >();
+
   addOperations<
 #define GET_OP_LIST
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEMOps.cpp.inc"

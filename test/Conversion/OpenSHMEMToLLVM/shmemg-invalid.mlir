@@ -1,0 +1,36 @@
+// RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --split-input-file --verify-diagnostics
+
+llvm.func @shmemg_sync_all() -> i64
+llvm.func @wrong_return() attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_sync_all}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.sync_all'}}
+  %rc = openshmem.shmemg.sync_all() : () -> i32
+  llvm.return
+}
+// -----
+llvm.func @shmemg_uchar_g(!llvm.ptr, i32) -> (i8 {llvm.signext})
+llvm.func @wrong_extension(%p: !llvm.ptr, %pe: i32) attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_uchar_g}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.g'}}
+  %r = openshmem.shmemg.g(%p, %pe) {kind = "uchar"} : (!llvm.ptr, i32) -> i8
+  llvm.return
+}
+// -----
+llvm.func @shmemg_quiet()
+gpu.module @device {
+  llvm.func @shmemg_quiet(i32)
+  gpu.func @kernel() kernel {
+    // expected-error@+2 {{incompatible declaration for @shmemg_quiet}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+    openshmem.shmemg.quiet() : () -> ()
+    gpu.return
+  }
+}
+// -----
+llvm.func @shmemg_fence() attributes {passthrough = ["nounwind", "readnone"]}
+llvm.func @bad_effects() attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_fence}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.fence'}}
+  openshmem.shmemg.fence() : () -> ()
+  llvm.return
+}

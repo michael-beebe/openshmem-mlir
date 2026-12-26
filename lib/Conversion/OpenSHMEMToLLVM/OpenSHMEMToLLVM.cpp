@@ -187,6 +187,7 @@ void openshmem::populateOpenSHMEMToLLVMConversionPatterns(
   patterns.add<MemRefDeallocOpLowering>(converter);
 
   // Populate OpenSHMEM-specific patterns
+  populateShmemgToLLVMConversionPatterns(patterns);
   populateSetupOpsToLLVMConversionPatterns(converter, patterns);
   populateMemoryOpsToLLVMConversionPatterns(converter, patterns);
   populateRMAOpsToLLVMConversionPatterns(converter, patterns);

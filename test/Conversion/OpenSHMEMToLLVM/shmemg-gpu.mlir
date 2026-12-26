@@ -1,0 +1,33 @@
+// RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm | FileCheck %s
+
+// CHECK-NOT: llvm.func @shmemg_my_pe
+// CHECK: llvm.func @shmemg_quiet_tg(){{$}}
+llvm.func @shmemg_quiet_tg()
+
+// CHECK-LABEL: gpu.module @device
+gpu.module @device {
+  // CHECK: llvm.func @shmemg_my_pe() -> i32 attributes {convergent}
+  // CHECK: llvm.func @shmemg_quiet_tg() attributes {convergent, passthrough = ["nounwind"]}
+  llvm.func @shmemg_quiet_tg() attributes {passthrough = ["nounwind"]}
+
+  // CHECK-LABEL: gpu.func @kernel()
+  gpu.func @kernel() kernel {
+    // CHECK: llvm.call @shmemg_quiet_tg() {convergent}
+    openshmem.shmemg.quiet() {scope = "tg"} : () -> ()
+    gpu.return
+  }
+
+  // CHECK-LABEL: gpu.func @helper()
+  gpu.func @helper() {
+    // CHECK: llvm.call @shmemg_my_pe() {convergent}
+    %pe = openshmem.shmemg.my_pe() : () -> i32
+    gpu.return
+  }
+
+  // CHECK-LABEL: llvm.func @llvm_helper()
+  llvm.func @llvm_helper() {
+    // CHECK: llvm.call @shmemg_my_pe() {convergent}
+    %pe = openshmem.shmemg.my_pe() : () -> i32
+    llvm.return
+  }
+}
