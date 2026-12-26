@@ -27,9 +27,11 @@ namespace mlir {
 namespace openshmem {
 namespace cir {
 
-static bool isHandle(Type type) {
+static ::cir::PointerType getDefaultPointer(Type type) {
   auto ptr = dyn_cast<::cir::PointerType>(type);
-  return ptr && !ptr.getAddrSpace();
+  if (!ptr || ptr != ::cir::PointerType::get(ptr.getPointee()))
+    return {};
+  return ptr;
 }
 
 static Value castValue(PatternRewriter &rewriter, Location loc, Type type,
@@ -58,13 +60,13 @@ struct ConvertCtxCreatePattern : public OpRewritePattern<::cir::CallOp> {
 
     Value options = args[withTeam ? 1 : 0];
     Value out = args.back();
-    auto outType = dyn_cast<::cir::PointerType>(out.getType());
+    auto outType = getDefaultPointer(out.getType());
     Type statusType = callOp.getResultTypes().front();
     if (options.getType() != rewriter.getType<::cir::IntType>(64, true) ||
         statusType != rewriter.getType<::cir::IntType>(32, true))
       return rewriter.notifyMatchFailure(callOp, "expected i64 long and i32 int");
-    if (!outType || outType.getAddrSpace() || !isHandle(outType.getPointee()) ||
-        (withTeam && !isHandle(args.front().getType())))
+    if (!outType || !getDefaultPointer(outType.getPointee()) ||
+        (withTeam && !getDefaultPointer(args.front().getType())))
       return rewriter.notifyMatchFailure(callOp, "expected pointer handles");
 
     Location loc = callOp.getLoc();
@@ -83,7 +85,7 @@ struct ConvertCtxCreatePattern : public OpRewritePattern<::cir::CallOp> {
     // Preserve the runtime's SHMEM_CTX_INVALID output on failure, too.
     Value ctx =
         castValue(rewriter, loc, outType.getPointee(), create->getResult(0));
-    rewriter.create<::cir::StoreOp>(loc, ctx, out);
+    rewriter.create<::cir::StoreOp>(loc, TypeRange{}, ValueRange{ctx, out});
     Value status = castValue(rewriter, loc, statusType, create->getResult(1));
     rewriter.replaceOp(callOp, status);
     return success();
@@ -104,7 +106,7 @@ struct ConvertCtxDestroyPattern : public OpRewritePattern<::cir::CallOp> {
       return failure();
 
     Value ctx = callOp.getArgOperands()[0];
-    if (isHandle(ctx.getType()))
+    if (getDefaultPointer(ctx.getType()))
       ctx = castValue(rewriter, callOp.getLoc(), rewriter.getType<CtxType>(),
                       ctx);
     else if (!isa<CtxType>(ctx.getType()))
