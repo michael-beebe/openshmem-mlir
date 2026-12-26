@@ -1,13 +1,16 @@
-// RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm | FileCheck %s
+// RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --verify-diagnostics | FileCheck %s
 
 !remote = memref<?xi32, #openshmem.symmetric_memory>
 !local = memref<100xi32>
 
 module {
   // CHECK-LABEL: @test_rma_symbols(
-  func.func @test_rma_symbols(%ctx: !openshmem.ctx, %dst: !remote, %src: !remote,
-                              %buf: !local, %n: index, %bytes: index, %pe: i32) {
+  func.func @test_rma_symbols(%ctx: !openshmem.ctx, %buf: !local, %n: index,
+                              %bytes: index, %pe: i32) {
     openshmem.region {
+      %dst = openshmem.malloc(%bytes) : index -> !remote
+      %src = openshmem.malloc(%bytes) : index -> !remote
+
       // CHECK: llvm.call @shmem_put32(
       openshmem.put(%dst, %buf, %n, %pe) : !remote, !local, index, i32
       // CHECK: llvm.call @shmem_ctx_put32(
@@ -33,6 +36,9 @@ module {
       openshmem.getmem(%buf, %src, %bytes, %pe) : !local, !remote, index, i32
       // CHECK: llvm.call @shmem_getmem_nbi(
       openshmem.getmem_nbi(%buf, %src, %bytes, %pe) : !local, !remote, index, i32
+
+      openshmem.free(%src) : !remote
+      openshmem.free(%dst) : !remote
     }
     return
   }
