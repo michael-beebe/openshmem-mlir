@@ -126,33 +126,33 @@ std::string getSizedFunctionName(StringRef baseName, Type elementType) {
 }
 
 std::string getRMASizedFunctionName(StringRef baseName, Type elementType) {
-  std::string funcName = "shmem_";
-
-  // Map MLIR types to OpenSHMEM RMA sized function names
-  // These use the pattern: shmem_put32, shmem_put64, shmem_get32, etc.
+  std::string sizeStr = "";
   if (elementType.isInteger(8)) {
-    funcName += baseName.str() + "8";
+    sizeStr = "8";
   } else if (elementType.isInteger(16)) {
-    funcName += baseName.str() + "16";
+    sizeStr = "16";
   } else if (elementType.isInteger(32)) {
-    funcName += baseName.str() + "32";
+    sizeStr = "32";
   } else if (elementType.isInteger(64)) {
-    funcName += baseName.str() + "64";
+    sizeStr = "64";
   } else if (elementType.isF16()) {
-    funcName += baseName.str() + "16";
+    sizeStr = "16";
   } else if (elementType.isF32()) {
-    funcName += baseName.str() + "32";
+    sizeStr = "32";
   } else if (elementType.isF64()) {
-    funcName += baseName.str() + "64";
+    sizeStr = "64";
   } else if (elementType.isF128()) {
-    funcName += baseName.str() + "128";
+    sizeStr = "128";
   } else {
-    // For unsupported types, fall back to generic name
-    funcName = "shmem_" + baseName.str();
-    return funcName;
+    return "shmem_" + baseName.str();
   }
 
-  return funcName;
+  if (baseName.ends_with("_nbi")) {
+    StringRef prefix = baseName.drop_back(4);
+    return "shmem_" + prefix.str() + sizeStr + "_nbi";
+  }
+
+  return "shmem_" + baseName.str() + sizeStr;
 }
 
 std::string getPt2ptSyncSizedFunctionName(StringRef baseName,
