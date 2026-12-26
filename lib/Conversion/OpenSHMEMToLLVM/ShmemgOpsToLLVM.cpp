@@ -11,9 +11,12 @@ using namespace mlir;
 using mlir::openshmem::ShmemgCallInfo;
 
 ShmemgCallInfo::ShmemgCallInfo(Operation *scope) : users(tables, scope) {
-  // Every valid convergencectrl token originates in a control intrinsic
-  // in the same function. MLIR can represent it as either kind of call.
   scope->walk([&](Operation *op) {
+    if (isa<FunctionOpInterface>(op) && op->hasAttr("convergent"))
+      initiallyConvergent.insert(op);
+
+    // Every valid convergencectrl token originates in a control intrinsic
+    // in the same function. MLIR can represent it as either kind of call.
     if (op->getNumResults() != 1 ||
         !isa<LLVM::LLVMTokenType>(op->getResult(0).getType()))
       return;
@@ -111,6 +114,10 @@ LogicalResult propagateConvergence(Operation *op, LLVM::LLVMFuncOp runtime,
   };
   for (size_t i = 0; i < functions.size(); ++i) {
     Operation *func = functions[i];
+    // Only marks added by this conversion imply that the callers were
+    // visited. The rewriter rolls those marks back with the rewrite.
+    if (func->hasAttr("convergent") && !info.initiallyConvergent.contains(func))
+      continue;
     mark(func);
     for (Operation *user : info.users.getUsers(func)) {
       auto call = dyn_cast<CallOpInterface>(user);

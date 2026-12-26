@@ -4,6 +4,15 @@
 // CHECK: declare void @shmemg_quiet_tg() #[[CONV:[0-9]+]]
 llvm.func @shmemg_quiet_tg()
 
+// A pre-existing convergence attribute does not imply marked callers.
+llvm.func @shmemg_fence() attributes {convergent}
+// CHECK: define void @fence_user() #[[CONV]]
+// CHECK: call void @shmemg_fence() #[[CONV]]
+llvm.func @fence_user() attributes {openshmem.device} {
+  llvm.call @shmemg_fence() : () -> ()
+  llvm.return
+}
+
 // CHECK: define void @entry(i1 {{.*}}) #[[CONV]]
 // CHECK: call void @middle(i1 {{.*}}) #[[CONV]]
 llvm.func @entry(%again: i1) attributes {openshmem.device} {
@@ -41,8 +50,10 @@ func.func @caller() attributes {openshmem.device} {
 
 // CHECK: define void @helper() #[[CONV]]
 // CHECK: call void @shmemg_quiet_tg() #[[CONV]]
+// CHECK: call void @shmemg_fence() #[[CONV]]
 func.func @helper() attributes {openshmem.device} {
   openshmem.shmemg.quiet() {scope = "tg"} : () -> ()
+  openshmem.shmemg.fence() : () -> ()
   return
 }
 

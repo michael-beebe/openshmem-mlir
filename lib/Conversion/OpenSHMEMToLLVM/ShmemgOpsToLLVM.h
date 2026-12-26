@@ -14,6 +14,7 @@ struct ShmemgCallInfo {
   SymbolTableCollection tables;
   SymbolUserMap users;
   llvm::SmallPtrSet<Operation *, 4> controlled;
+  llvm::SmallPtrSet<Operation *, 4> initiallyConvergent;
 };
 
 void populateShmemgToLLVMConversionPatterns(RewritePatternSet &patterns,
