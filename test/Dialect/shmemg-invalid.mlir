@@ -82,3 +82,15 @@ func.func @host(%n: i64) {
   }
   return
 }
+// -----
+llvm.func ptx_kernelcc @cuda(%p: !llvm.ptr) {
+  // expected-error@+1 {{requires a host function}}
+  openshmem.shmemg.free(%p) : (!llvm.ptr) -> ()
+  llvm.return
+}
+// -----
+llvm.func amdgpu_kernelcc @hip(%n: i64) {
+  // expected-error@+1 {{requires a host function}}
+  %p = openshmem.shmemg.malloc(%n) : (i64) -> !llvm.ptr
+  llvm.return
+}

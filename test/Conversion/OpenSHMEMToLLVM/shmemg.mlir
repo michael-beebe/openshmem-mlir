@@ -48,3 +48,24 @@ llvm.func @group(%ivar: !llvm.ptr, %code: i32, %s: i16) attributes {openshmem.de
       : (!llvm.ptr, i32, i16) -> i32
   llvm.return
 }
+
+// CHECK-LABEL: llvm.func ptx_kernelcc @cuda
+llvm.func ptx_kernelcc @cuda() {
+  // CHECK: llvm.call @shmemg_quiet() {convergent}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}
+
+// CHECK-LABEL: llvm.func amdgpu_kernelcc @hip
+llvm.func amdgpu_kernelcc @hip() {
+  // CHECK: llvm.call @shmemg_quiet() {convergent}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}
+
+// CHECK-LABEL: llvm.func ptx_devicecc @helper
+llvm.func ptx_devicecc @helper() {
+  // CHECK: llvm.call @shmemg_quiet() {convergent}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}

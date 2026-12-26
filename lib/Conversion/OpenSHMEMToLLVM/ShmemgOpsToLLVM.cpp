@@ -8,6 +8,15 @@
 using namespace mlir;
 
 namespace {
+bool isRuntimeDeclaration(LLVM::LLVMFuncOp func, bool host) {
+  // Kernel markers can change the calling convention during LLVM export.
+  return func && func.isExternal() &&
+         func.getLinkage() == LLVM::Linkage::External &&
+         func.getCConv() == LLVM::CConv::C && !func->hasAttr("gpu.kernel") &&
+         !func->hasAttr("nvvm.kernel") && !func->hasAttr("rocdl.kernel") &&
+         !(host && func->hasAttr("openshmem.device"));
+}
+
 // Passthrough can also encode memory restrictions (e.g. readnone) that
 // would let LLVM remove or reorder communication.
 bool hasCompatiblePassthrough(LLVM::LLVMFuncOp func) {
@@ -75,12 +84,12 @@ struct ShmemgLowering : ConversionPattern {
     LLVM::LLVMFuncOp func;
     if (Operation *symbol = SymbolTable::lookupSymbolIn(symbols, name)) {
       func = dyn_cast<LLVM::LLVMFuncOp>(symbol);
-      if (!func || func.getFunctionType() != type ||
-          func.getCConv() != LLVM::CConv::C || func.getArgAttrsAttr() != args ||
-          func.getResAttrsAttr() != results || func.getMemoryEffectsAttr() ||
+      if (!isRuntimeDeclaration(func, host) || func.getFunctionType() != type ||
+          func.getArgAttrsAttr() != args || func.getResAttrsAttr() != results ||
+          func.getMemoryEffectsAttr() || func.getWillReturnAttr() ||
           !hasCompatiblePassthrough(func))
         return op->emitOpError("incompatible declaration for @") << name
-               << "; expected C ABI " << type;
+               << "; expected external C ABI declaration " << type;
       if (!host && !func.getConvergentAttr())
         rewriter.modifyOpInPlace(func, [&] { func.setConvergent(true); });
     } else {

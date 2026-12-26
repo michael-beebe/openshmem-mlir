@@ -46,3 +46,35 @@ func.func @unoutlined() {
   }
   return
 }
+// -----
+llvm.func internal @shmemg_quiet() { llvm.return }
+llvm.func @local_stub() attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_quiet}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}
+// -----
+llvm.func @shmemg_free(%p: !llvm.ptr) { llvm.return }
+llvm.func @external_definition(%p: !llvm.ptr) {
+  // expected-error@+2 {{incompatible declaration for @shmemg_free}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.free'}}
+  openshmem.shmemg.free(%p) : (!llvm.ptr) -> ()
+  llvm.return
+}
+// -----
+llvm.func extern_weak @shmemg_quiet()
+llvm.func @weak_runtime() attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_quiet}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}
+// -----
+llvm.func @shmemg_quiet() attributes {nvvm.kernel}
+llvm.func @kernel_as_callee() attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_quiet}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+  openshmem.shmemg.quiet() : () -> ()
+  llvm.return
+}

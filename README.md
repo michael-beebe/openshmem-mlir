@@ -149,9 +149,15 @@ Once converted, generate LLVM IR with `mlir-translate` and lower to objects via
 ./scripts/test_conversion.sh --toolchain incubator --verbose
 ```
 
-The helper validates OpenSHMEM→LLVM lowering against the patterns in
-`test/Conversion/OpenSHMEMToLLVM`. Verbose mode prints representative input and
-output snippets for easier comparison when developing new patterns.
+The script smoke-tests conversion and verifies expected diagnostics for
+`*-invalid.mlir`. It does not run FileCheck. To check the generated `shmemg`
+calls with an upstream build and LLVM's `FileCheck` on `PATH`:
+
+```bash
+test_file=test/Conversion/OpenSHMEMToLLVM/shmemg.mlir
+build-upstream/bin/shmem-mlir-opt "$test_file" --convert-openshmem-to-llvm |
+  FileCheck "$test_file"
+```
 
 ### Example Artifacts
 
