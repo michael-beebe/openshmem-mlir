@@ -15,6 +15,7 @@
 #include "Pt2ptSyncOpsToLLVM.h"
 #include "RMAOpsToLLVM.h"
 #include "SetupOpsToLLVM.h"
+#include "ShmemgOpsToLLVM.h"
 #include "SyncOpsToLLVM.h"
 #include "TeamOpsToLLVM.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
@@ -23,6 +24,8 @@
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -49,6 +52,9 @@ using namespace mlir::openshmem;
 //===----------------------------------------------------------------------===//
 // Pass and conversion setup
 //===----------------------------------------------------------------------===//
+
+static void populateCommonPatterns(LLVMTypeConverter &converter,
+                                   RewritePatternSet &patterns);
 
 struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
   ConvertOpenSHMEMToLLVMPass()
@@ -78,10 +84,16 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
 
     // Configure conversion target
     target.addLegalDialect<LLVM::LLVMDialect>();
+    // Outlined helpers and their callers may acquire convergence before
+    // their own lowering to LLVM.
+    target.addLegalOp<func::FuncOp, func::CallOp, gpu::GPUFuncOp>();
     target.addIllegalDialect<openshmem::OpenSHMEMDialect>();
 
-    // Populate conversion patterns
-    openshmem::populateOpenSHMEMToLLVMConversionPatterns(converter, patterns);
+    // Existing direct calls survive this pass. Index them once, before any
+    // runtime declarations and calls are inserted.
+    const ShmemgCallInfo info(getOperation());
+    populateCommonPatterns(converter, patterns);
+    populateShmemgToLLVMConversionPatterns(patterns, &info);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))
@@ -152,6 +164,12 @@ struct MemRefDeallocOpLowering
 
 void openshmem::populateOpenSHMEMToLLVMConversionPatterns(
     LLVMTypeConverter &converter, RewritePatternSet &patterns) {
+  populateCommonPatterns(converter, patterns);
+  populateShmemgToLLVMConversionPatterns(patterns);
+}
+
+static void populateCommonPatterns(LLVMTypeConverter &converter,
+                                   RewritePatternSet &patterns) {
 
   // Add type conversions for OpenSHMEM types
   // Note: OpenSHMEM_Retval has been removed and replaced with I32

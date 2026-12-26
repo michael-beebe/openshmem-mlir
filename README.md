@@ -30,6 +30,44 @@ keep example artifacts up to date.
 - **Reference Outputs** – The `examples/` directory contains sequential
 	snapshots of the pipeline for a `hello_shmem` program.
 
+## RaiderSHMEM GPU interface
+
+Use `shmem-mlir-opt --convert-openshmem-to-llvm` directly on MLIR. Host
+`openshmem.shmemg.{malloc,calloc,align,free}` manage the GPU symmetric heap,
+not the host heap. Functions in `gpu.module` are device functions, including
+non-kernel helpers. Inline `gpu.launch` bodies also run on the device.
+[Outline them](test/Dialect/shmemg-launch.mlir) with `mlir-opt --gpu-kernel-outlining`
+before LLVM lowering so declarations land in the GPU module. Elsewhere use
+`openshmem.device` and compile for the device image. The marker does not
+launch a kernel or initialize a runtime.
+
+Run `convert-openshmem-to-llvm` after outlining and before lowering `func`
+and GPU helpers to LLVM. It marks device calls and their direct callers
+convergent. For indirect calls or callers outside the module, preserve
+convergence at the call site and on the enclosing functions.
+
+```mlir
+llvm.func @allocate(%bytes: i64) -> !llvm.ptr {
+  %p = openshmem.shmemg.malloc(%bytes) : (i64) -> !llvm.ptr
+  llvm.return %p : !llvm.ptr
+}
+llvm.func @issue(%ctx: !llvm.ptr, %dst: !llvm.ptr, %src: !llvm.ptr,
+                 %bytes: i64, %pe: i32) attributes {openshmem.device} {
+  openshmem.shmemg.putmem_nbi(%ctx, %dst, %src, %bytes, %pe)
+      {scope = "tg"} : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i32) -> ()
+  openshmem.shmemg.quiet(%ctx) {scope = "tg"} : (!llvm.ptr) -> ()
+  llvm.return
+}
+```
+
+Use the C argument order and generic `!llvm.ptr` for addresses and opaque
+device handles. Omit the leading context for the device default. Omit `scope`
+for one thread; `"tg"` requires the whole block and `"htg"` the whole warp
+or wavefront, with matching arguments. Team synchronization does not replace
+quiet. Typed operations use the C suffix as `kind` (e.g. `"uint64"`); device
+`longdouble` is `f64` on CUDA/HIP. See [the lowering example](test/Conversion/OpenSHMEMToLLVM/shmemg.mlir)
+for fetching NBI output placement and signal operations.
+
 ## Repository Layout
 
 | Path | Purpose |
@@ -116,9 +154,15 @@ Once converted, generate LLVM IR with `mlir-translate` and lower to objects via
 ./scripts/test_conversion.sh --toolchain incubator --verbose
 ```
 
-The helper validates OpenSHMEM→LLVM lowering against the patterns in
-`test/Conversion/OpenSHMEMToLLVM`. Verbose mode prints representative input and
-output snippets for easier comparison when developing new patterns.
+The script smoke-tests conversion and verifies expected diagnostics for
+`*-invalid.mlir`. It does not run FileCheck. To check the generated `shmemg`
+calls with an upstream build and LLVM's `FileCheck` on `PATH`:
+
+```bash
+test_file=test/Conversion/OpenSHMEMToLLVM/shmemg.mlir
+build-upstream/bin/shmem-mlir-opt "$test_file" --convert-openshmem-to-llvm |
+  FileCheck "$test_file"
+```
 
 ### Example Artifacts
 

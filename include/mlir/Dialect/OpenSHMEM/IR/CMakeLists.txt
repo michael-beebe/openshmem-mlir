@@ -7,6 +7,11 @@ mlir_tablegen(OpenSHMEMOps.h.inc -gen-op-decls)
 mlir_tablegen(OpenSHMEMOps.cpp.inc -gen-op-defs)
 add_public_tablegen_target(MLIROpenSHMEMOpsIncGen)
 
+set(LLVM_TARGET_DEFINITIONS ShmemgOps.td)
+mlir_tablegen(ShmemgOps.h.inc -gen-op-decls)
+mlir_tablegen(ShmemgOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(MLIRShmemgOpsIncGen)
+
 # Types
 set(LLVM_TARGET_DEFINITIONS OpenSHMEMTypes.td)
 mlir_tablegen(OpenSHMEMTypesGen.h.inc -gen-typedef-decls)
