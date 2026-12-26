@@ -154,6 +154,7 @@ fi
 total_tests=0
 passed_tests=0
 failed_tests=0
+missing_suites=0
 
 # Function to run a test
 run_test() {
@@ -186,7 +187,6 @@ run_test() {
         fi
         
         passed_tests=$((passed_tests + 1))
-        return 0
     else
         echo -e "  ${RED}✗${NC} ${test_name}"
         
@@ -199,7 +199,22 @@ run_test() {
         fi
         
         failed_tests=$((failed_tests + 1))
-        return 1
+    fi
+}
+
+run_suite() {
+    local suite_dir="${TEST_DIR}/Conversion/$1"
+    local pass_flag="$2"
+    local start_count="${total_tests}"
+    local test_file
+
+    for test_file in "${suite_dir}"/*.mlir; do
+        [[ -f "${test_file}" ]] || continue
+        run_test "${test_file}" "${pass_flag}"
+    done
+    if [[ ${total_tests} -eq ${start_count} ]]; then
+        echo "Error: no conversion tests found in ${suite_dir}" >&2
+        missing_suites=$((missing_suites + 1))
     fi
 }
 
@@ -207,16 +222,10 @@ run_test() {
 echo -e "${YELLOW}═══ Stage 1: CIR → OpenSHMEM MLIR Conversion ═══${NC}"
 echo ""
 
-CIR_TO_OPENSHMEM_DIR="${TEST_DIR}/Conversion/CIRToOpenSHMEM"
-if ! has_pass --convert-cir-to-openshmem; then
-    echo -e "${YELLOW}  Skipping CIR conversion tests: --convert-cir-to-openshmem unsupported by ${SHMEM_MLIR_OPT}${NC}"
-elif [[ -d "${CIR_TO_OPENSHMEM_DIR}" ]]; then
-    for test_file in "${CIR_TO_OPENSHMEM_DIR}"/*.mlir; do
-        [[ -f "${test_file}" ]] || continue
-        run_test "${test_file}" "--convert-cir-to-openshmem"
-    done
+if has_pass --convert-cir-to-openshmem; then
+    run_suite CIRToOpenSHMEM --convert-cir-to-openshmem
 else
-    echo -e "${YELLOW}  No CIR conversion tests found${NC}"
+    echo -e "${YELLOW}  Skipping CIR conversion tests: --convert-cir-to-openshmem unsupported by ${SHMEM_MLIR_OPT}${NC}"
 fi
 
 echo ""
@@ -225,15 +234,7 @@ echo ""
 echo -e "${YELLOW}═══ Stage 2: OpenSHMEM MLIR → LLVM MLIR Lowering ═══${NC}"
 echo ""
 
-OPENSHMEM_TO_LLVM_DIR="${TEST_DIR}/Conversion/OpenSHMEMToLLVM"
-if [[ -d "${OPENSHMEM_TO_LLVM_DIR}" ]]; then
-    for test_file in "${OPENSHMEM_TO_LLVM_DIR}"/*.mlir; do
-        [[ -f "${test_file}" ]] || continue
-        run_test "${test_file}" "--convert-openshmem-to-llvm"
-    done
-else
-    echo -e "${YELLOW}  No OpenSHMEM lowering tests found${NC}"
-fi
+run_suite OpenSHMEMToLLVM --convert-openshmem-to-llvm
 
 echo ""
 
@@ -247,8 +248,8 @@ echo -e "  ${GREEN}Passed:${NC}       ${passed_tests}"
 echo -e "  ${RED}Failed:${NC}       ${failed_tests}"
 echo ""
 
-if [[ ${total_tests} -eq 0 ]]; then
-    echo "Error: no conversion tests ran" >&2
+if [[ ${missing_suites} -ne 0 ]]; then
+    echo "Error: ${missing_suites} supported conversion suite(s) had no tests" >&2
     exit 1
 elif [[ ${failed_tests} -eq 0 ]]; then
     echo -e "${GREEN}✓ All tests passed!${NC}"
