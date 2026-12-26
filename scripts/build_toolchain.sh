@@ -90,17 +90,8 @@ build_upstream() {
     git clone --depth 1 --branch "${branch}" "${repo}" "${TC_SRC_DIR}"
   else
     echo "==> Updating existing checkout..."
-    set +e
     git -C "${TC_SRC_DIR}" fetch --depth 1 origin "${branch}"
-    local fetch_status=$?
-    set -e
-    if [[ ${fetch_status} -ne 0 ]]; then
-      echo "==> Fetch failed, re-cloning fresh copy..."
-      rm -rf "${TC_SRC_DIR}"
-      git clone --depth 1 --branch "${branch}" "${repo}" "${TC_SRC_DIR}"
-    else
-      git -C "${TC_SRC_DIR}" checkout --detach FETCH_HEAD
-    fi
+    git -C "${TC_SRC_DIR}" checkout --detach FETCH_HEAD
   fi
 
   mkdir -p "${TC_BUILD_DIR}" "${TC_INSTALL_DIR}"
