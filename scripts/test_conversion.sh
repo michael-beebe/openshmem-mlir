@@ -136,6 +136,20 @@ if [[ ! -x "${SHMEM_MLIR_OPT}" ]]; then
     exit 1
 fi
 
+if ! driver_help=$("${SHMEM_MLIR_OPT}" --help); then
+    echo "Error: failed to query ${SHMEM_MLIR_OPT} --help" >&2
+    exit 1
+fi
+
+has_pass() {
+    [[ "${driver_help}" =~ (^|$'\n')[[:blank:]]*"$1"([[:space:]]|$) ]]
+}
+
+if ! has_pass --convert-openshmem-to-llvm; then
+    echo "Error: ${SHMEM_MLIR_OPT} does not register --convert-openshmem-to-llvm" >&2
+    exit 1
+fi
+
 # Test counters
 total_tests=0
 passed_tests=0
@@ -194,7 +208,9 @@ echo -e "${YELLOW}═══ Stage 1: CIR → OpenSHMEM MLIR Conversion ═══
 echo ""
 
 CIR_TO_OPENSHMEM_DIR="${TEST_DIR}/Conversion/CIRToOpenSHMEM"
-if [[ -d "${CIR_TO_OPENSHMEM_DIR}" ]]; then
+if ! has_pass --convert-cir-to-openshmem; then
+    echo -e "${YELLOW}  Skipping CIR conversion tests: --convert-cir-to-openshmem unsupported by ${SHMEM_MLIR_OPT}${NC}"
+elif [[ -d "${CIR_TO_OPENSHMEM_DIR}" ]]; then
     for test_file in "${CIR_TO_OPENSHMEM_DIR}"/*.mlir; do
         [[ -f "${test_file}" ]] || continue
         run_test "${test_file}" "--convert-cir-to-openshmem"
@@ -231,7 +247,10 @@ echo -e "  ${GREEN}Passed:${NC}       ${passed_tests}"
 echo -e "  ${RED}Failed:${NC}       ${failed_tests}"
 echo ""
 
-if [[ ${failed_tests} -eq 0 ]]; then
+if [[ ${total_tests} -eq 0 ]]; then
+    echo "Error: no conversion tests ran" >&2
+    exit 1
+elif [[ ${failed_tests} -eq 0 ]]; then
     echo -e "${GREEN}✓ All tests passed!${NC}"
     echo ""
     if [[ ${VERBOSE} -eq 0 ]]; then
