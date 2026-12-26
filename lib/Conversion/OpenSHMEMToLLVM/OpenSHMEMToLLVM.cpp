@@ -15,6 +15,7 @@
 #include "Pt2ptSyncOpsToLLVM.h"
 #include "RMAOpsToLLVM.h"
 #include "SetupOpsToLLVM.h"
+#include "ShmemgOpsToLLVM.h"
 #include "SyncOpsToLLVM.h"
 #include "TeamOpsToLLVM.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"

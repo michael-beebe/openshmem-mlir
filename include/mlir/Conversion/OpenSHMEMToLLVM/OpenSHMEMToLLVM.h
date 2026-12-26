@@ -23,8 +23,6 @@ std::unique_ptr<Pass> createConvertOpenSHMEMToLLVMPass();
 
 namespace openshmem {
 
-void populateShmemgToLLVMConversionPatterns(RewritePatternSet &patterns);
-
 /// Populate the given list with patterns that convert from OpenSHMEM to LLVM.
 void populateOpenSHMEMToLLVMConversionPatterns(LLVMTypeConverter &converter,
                                                RewritePatternSet &patterns);

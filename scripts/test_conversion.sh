@@ -159,14 +159,17 @@ missing_suites=0
 # Function to run a test
 run_test() {
     local test_file="$1"
-    local pass_flags="$2"
+    local pass_flags=("$2")
     local test_name="$(basename "${test_file}")"
+    if [[ "${test_name}" == *-invalid.mlir ]]; then
+        pass_flags+=(--split-input-file --verify-diagnostics)
+    fi
     
     total_tests=$((total_tests + 1))
     
     # Run the test
     local output
-    if output=$("${SHMEM_MLIR_OPT}" "${test_file}" ${pass_flags} 2>&1); then
+    if output=$("${SHMEM_MLIR_OPT}" "${test_file}" "${pass_flags[@]}" 2>&1); then
         echo -e "  ${GREEN}✓${NC} ${test_name}"
         
         # If verbose mode, show before and after

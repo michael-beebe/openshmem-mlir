@@ -71,3 +71,14 @@ gpu.module @device {
     llvm.return
   }
 }
+// -----
+func.func @host(%n: i64) {
+  %one = arith.constant 1 : index
+  gpu.launch blocks(%bx, %by, %bz) in (%gx = %one, %gy = %one, %gz = %one)
+             threads(%tx, %ty, %tz) in (%sx = %one, %sy = %one, %sz = %one) {
+    // expected-error@+1 {{requires a host function}}
+    %p = openshmem.shmemg.malloc(%n) : (i64) -> !llvm.ptr
+    gpu.terminator
+  }
+  return
+}

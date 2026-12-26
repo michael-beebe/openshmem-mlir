@@ -44,14 +44,16 @@ LogicalResult verifyShmemg(Operation *op, bool host, Family family, bool groups)
   auto func = op->getParentOfType<FunctionOpInterface>();
   if (!func)
     return op->emitOpError("requires an enclosing function");
-  bool device = func->getParentOfType<gpu::GPUModuleOp>() ||
+  auto launch = op->getParentOfType<gpu::LaunchOp>();
+  bool device = launch || func->getParentOfType<gpu::GPUModuleOp>() ||
                 func->hasAttrOfType<UnitAttr>("openshmem.device") ||
                 func->hasAttr("gpu.kernel") || func->hasAttr("nvvm.kernel") ||
                 func->hasAttr("rocdl.kernel");
   if (host == device)
     return op->emitOpError(host ? "requires a host function"
                                 : "requires a device function (openshmem.device)");
-  if (device && op->getParentOfType<openshmem::Region>())
+  auto region = op->getParentOfType<openshmem::Region>();
+  if (device && region && (!launch || launch->isAncestor(region)))
     return op->emitOpError("cannot run inside a host initialization region");
 
   for (NamedAttribute attr : op->getDiscardableAttrs())

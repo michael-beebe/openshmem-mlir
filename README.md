@@ -35,8 +35,11 @@ keep example artifacts up to date.
 Use `shmem-mlir-opt --convert-openshmem-to-llvm` directly on MLIR. Host
 `openshmem.shmemg.{malloc,calloc,align,free}` manage the GPU symmetric heap,
 not the host heap. Functions in `gpu.module` are device functions, including
-non-kernel helpers. Elsewhere use `openshmem.device` and compile for the
-device image. The marker does not launch a kernel or initialize a runtime.
+non-kernel helpers. Inline `gpu.launch` bodies also run on the device.
+[Outline them](test/Dialect/shmemg-launch.mlir) with `mlir-opt --gpu-kernel-outlining`
+before LLVM lowering so declarations land in the GPU module. Elsewhere use
+`openshmem.device` and compile for the device image. The marker does not
+launch a kernel or initialize a runtime.
 
 ```mlir
 llvm.func @allocate(%bytes: i64) -> !llvm.ptr {

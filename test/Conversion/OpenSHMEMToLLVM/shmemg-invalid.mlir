@@ -34,3 +34,15 @@ llvm.func @bad_effects() attributes {openshmem.device} {
   openshmem.shmemg.fence() : () -> ()
   llvm.return
 }
+// -----
+func.func @unoutlined() {
+  %one = arith.constant 1 : index
+  gpu.launch blocks(%bx, %by, %bz) in (%gx = %one, %gy = %one, %gz = %one)
+             threads(%tx, %ty, %tz) in (%sx = %one, %sy = %one, %sz = %one) {
+    // expected-error@+2 {{outline gpu.launch before lowering to LLVM}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.quiet'}}
+    openshmem.shmemg.quiet() : () -> ()
+    gpu.terminator
+  }
+  return
+}

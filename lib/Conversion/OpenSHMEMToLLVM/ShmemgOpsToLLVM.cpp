@@ -1,4 +1,5 @@
-#include "mlir/Conversion/OpenSHMEMToLLVM/OpenSHMEMToLLVM.h"
+#include "ShmemgOpsToLLVM.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/OpenSHMEM/IR/ShmemgOps.h"
 #include "mlir/IR/SymbolTable.h"
@@ -44,6 +45,9 @@ struct ShmemgLowering : ConversionPattern {
 
   LogicalResult matchAndRewrite(Operation *op, ArrayRef<Value> operands,
                                 ConversionPatternRewriter &rewriter) const override {
+    if (op->getParentOfType<gpu::LaunchOp>())
+      return op->emitOpError("outline gpu.launch before lowering to LLVM");
+
     StringRef base = op->getName().stripDialect().split('.').second;
     std::string name = "shmemg_";
     if (operands.size() > requiredOperands)
