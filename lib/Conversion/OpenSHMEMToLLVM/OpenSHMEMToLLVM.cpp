@@ -53,6 +53,9 @@ using namespace mlir::openshmem;
 // Pass and conversion setup
 //===----------------------------------------------------------------------===//
 
+static void populateCommonPatterns(LLVMTypeConverter &converter,
+                                   RewritePatternSet &patterns);
+
 struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
   ConvertOpenSHMEMToLLVMPass()
       : OperationPass(TypeID::get<ConvertOpenSHMEMToLLVMPass>()) {}
@@ -86,8 +89,12 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
     target.addLegalOp<func::FuncOp, func::CallOp, gpu::GPUFuncOp>();
     target.addIllegalDialect<openshmem::OpenSHMEMDialect>();
 
-    // Populate conversion patterns
-    openshmem::populateOpenSHMEMToLLVMConversionPatterns(converter, patterns);
+    // Existing direct calls survive this pass. Index them once, before any
+    // runtime declarations and calls are inserted.
+    SymbolTableCollection tables;
+    const SymbolUserMap users(tables, getOperation());
+    populateCommonPatterns(converter, patterns);
+    populateShmemgToLLVMConversionPatterns(patterns, &users);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))
@@ -158,6 +165,12 @@ struct MemRefDeallocOpLowering
 
 void openshmem::populateOpenSHMEMToLLVMConversionPatterns(
     LLVMTypeConverter &converter, RewritePatternSet &patterns) {
+  populateCommonPatterns(converter, patterns);
+  populateShmemgToLLVMConversionPatterns(patterns);
+}
+
+static void populateCommonPatterns(LLVMTypeConverter &converter,
+                                   RewritePatternSet &patterns) {
 
   // Add type conversions for OpenSHMEM types
   // Note: OpenSHMEM_Retval has been removed and replaced with I32
@@ -193,7 +206,6 @@ void openshmem::populateOpenSHMEMToLLVMConversionPatterns(
   patterns.add<MemRefDeallocOpLowering>(converter);
 
   // Populate OpenSHMEM-specific patterns
-  populateShmemgToLLVMConversionPatterns(patterns);
   populateSetupOpsToLLVMConversionPatterns(converter, patterns);
   populateMemoryOpsToLLVMConversionPatterns(converter, patterns);
   populateRMAOpsToLLVMConversionPatterns(converter, patterns);

@@ -3,9 +3,11 @@
 
 namespace mlir {
 class RewritePatternSet;
+class SymbolUserMap;
 
 namespace openshmem {
-void populateShmemgToLLVMConversionPatterns(RewritePatternSet &patterns);
+void populateShmemgToLLVMConversionPatterns(RewritePatternSet &patterns,
+                                           const SymbolUserMap *users = nullptr);
 } // namespace openshmem
 } // namespace mlir
 

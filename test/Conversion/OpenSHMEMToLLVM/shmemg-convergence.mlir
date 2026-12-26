@@ -1,7 +1,10 @@
 // RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm | mlir-opt --convert-func-to-llvm \
 // RUN:   | mlir-translate --mlir-to-llvmir | FileCheck %s
 
-// CHECK: define void @entry(i1 {{.*}}) #[[CONV:[0-9]+]]
+// CHECK: declare void @shmemg_quiet_tg() #[[CONV:[0-9]+]]
+llvm.func @shmemg_quiet_tg()
+
+// CHECK: define void @entry(i1 {{.*}}) #[[CONV]]
 // CHECK: call void @middle(i1 {{.*}}) #[[CONV]]
 llvm.func @entry(%again: i1) attributes {openshmem.device} {
   llvm.call @middle(%again) : (i1) -> ()
@@ -25,7 +28,7 @@ llvm.func @middle(%again: i1) attributes {openshmem.device} {
 // CHECK: define void @leaf() #[[LEAF:[0-9]+]]
 // CHECK: call void @shmemg_quiet_tg() #[[CONV]]
 llvm.func @leaf() attributes {openshmem.device, no_inline} {
-  openshmem.shmemg.quiet() {scope = "tg"} : () -> ()
+  llvm.call @shmemg_quiet_tg() : () -> ()
   llvm.return
 }
 
@@ -37,6 +40,7 @@ func.func @caller() attributes {openshmem.device} {
 }
 
 // CHECK: define void @helper() #[[CONV]]
+// CHECK: call void @shmemg_quiet_tg() #[[CONV]]
 func.func @helper() attributes {openshmem.device} {
   openshmem.shmemg.quiet() {scope = "tg"} : () -> ()
   return

@@ -69,9 +69,11 @@ bool compatibleAttrs(ArrayAttr actual, ArrayAttr required) {
 
 // A convergent runtime call must not be moved across divergent control flow
 // by moving a call to its enclosing helper. Follow only direct symbol uses.
-LogicalResult propagateConvergence(Operation *op, Operation *symbols,
-                                   ConversionPatternRewriter &rewriter) {
+void propagateConvergence(Operation *op, LLVM::LLVMFuncOp runtime,
+                          const SymbolUserMap &users,
+                          ConversionPatternRewriter &rewriter) {
   llvm::SmallSetVector<Operation *, 8> functions;
+  functions.insert(runtime);
   functions.insert(op->getParentOfType<FunctionOpInterface>());
   auto mark = [&](Operation *target) {
     if (!target->hasAttr("convergent"))
@@ -82,11 +84,8 @@ LogicalResult propagateConvergence(Operation *op, Operation *symbols,
   for (size_t i = 0; i < functions.size(); ++i) {
     Operation *func = functions[i];
     mark(func);
-    auto uses = SymbolTable::getSymbolUses(func, symbols);
-    if (!uses)
-      return op->emitOpError("cannot determine direct callers for convergence");
-    for (const auto &use : *uses) {
-      auto call = dyn_cast<CallOpInterface>(use.getUser());
+    for (Operation *user : users.getUsers(func)) {
+      auto call = dyn_cast<CallOpInterface>(user);
       if (!call || call.resolveCallable() != func)
         continue;
       mark(call);
@@ -94,14 +93,13 @@ LogicalResult propagateConvergence(Operation *op, Operation *symbols,
         functions.insert(caller);
     }
   }
-  return success();
 }
 
 struct ShmemgLowering : ConversionPattern {
   ShmemgLowering(MLIRContext *context, StringRef name, unsigned requiredOperands,
-                 bool host)
+                 bool host, const SymbolUserMap *users)
       : ConversionPattern(name, 1, context), requiredOperands(requiredOperands),
-        host(host) {}
+        host(host), users(users) {}
 
   LogicalResult matchAndRewrite(Operation *op, ArrayRef<Value> operands,
                                 ConversionPatternRewriter &rewriter) const override {
@@ -142,20 +140,24 @@ struct ShmemgLowering : ConversionPattern {
           !hasCompatiblePassthrough(func))
         return op->emitOpError("incompatible declaration for @") << name
                << "; expected external C ABI declaration " << type;
-      if (!host && !func.getConvergentAttr())
-        rewriter.modifyOpInPlace(func, [&] { func.setConvergent(true); });
     } else {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(&symbols->getRegion(0).front());
       func = rewriter.create<LLVM::LLVMFuncOp>(loc, name, type);
-      func.setConvergent(!host);
       if (args)
         func.setArgAttrsAttr(args);
       if (results)
         func.setResAttrsAttr(results);
     }
-    if (!host && failed(propagateConvergence(op, symbols, rewriter)))
-      return failure();
+    if (!host) {
+      if (users) {
+        propagateConvergence(op, func, *users, rewriter);
+      } else {
+        // Independently registered patterns can run on a different IR each time.
+        SymbolTableCollection tables;
+        propagateConvergence(op, func, SymbolUserMap(tables, symbols), rewriter);
+      }
+    }
     auto call = rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, func, operands);
     call.setConvergent(!host);
     if (args)
@@ -167,19 +169,20 @@ struct ShmemgLowering : ConversionPattern {
 
   unsigned requiredOperands;
   bool host;
+  const SymbolUserMap *users;
 };
 
 template <typename... Ops>
-void addPatterns(RewritePatternSet &patterns) {
+void addPatterns(RewritePatternSet &patterns, const SymbolUserMap *users) {
   (patterns.add<ShmemgLowering>(patterns.getContext(), Ops::getOperationName(),
-                                Ops::requiredOperands, Ops::isHost), ...);
+                                Ops::requiredOperands, Ops::isHost, users), ...);
 }
 } // namespace
 
 void mlir::openshmem::populateShmemgToLLVMConversionPatterns(
-    RewritePatternSet &patterns) {
+    RewritePatternSet &patterns, const SymbolUserMap *users) {
   addPatterns<
 #define GET_OP_LIST
 #include "mlir/Dialect/OpenSHMEM/IR/ShmemgOps.cpp.inc"
-      >(patterns);
+      >(patterns, users);
 }
