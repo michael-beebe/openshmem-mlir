@@ -94,3 +94,13 @@ llvm.func amdgpu_kernelcc @hip(%n: i64) {
   %p = openshmem.shmemg.malloc(%n) : (i64) -> !llvm.ptr
   llvm.return
 }
+// -----
+llvm.func @invalid_signal(%ctx: !llvm.ptr, %dst: !llvm.ptr, %src: !llvm.ptr,
+                          %n: i64, %sig: !llvm.ptr, %value: i64, %pe: i32)
+    attributes {openshmem.device} {
+  %bad = llvm.mlir.constant(2 : i32) : i32
+  // expected-error@+1 {{signal operation must be SET (0) or ADD (1)}}
+  openshmem.shmemg.putmem_signal(%ctx, %dst, %src, %n, %sig, %value, %bad, %pe)
+      : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, i32, i32) -> ()
+  llvm.return
+}

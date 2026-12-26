@@ -4,6 +4,14 @@
 // CHECK: llvm.func @shmemg_quiet_tg(){{$}}
 llvm.func @shmemg_quiet_tg()
 
+// CHECK: llvm.func @llvm_helper() {
+// CHECK: llvm.call @llvm_helper() : () -> ()
+llvm.func @llvm_helper() { llvm.return }
+llvm.func @host() {
+  llvm.call @llvm_helper() : () -> ()
+  llvm.return
+}
+
 // CHECK-LABEL: gpu.module @device
 gpu.module @device {
   // CHECK: llvm.func @shmemg_my_pe() -> i32 attributes {convergent}
@@ -12,6 +20,8 @@ gpu.module @device {
 
   // CHECK-LABEL: gpu.func @kernel()
   gpu.func @kernel() kernel {
+    // CHECK: llvm.call @llvm_helper() {convergent}
+    llvm.call @llvm_helper() : () -> ()
     // CHECK: llvm.call @shmemg_quiet_tg() {convergent}
     openshmem.shmemg.quiet() {scope = "tg"} : () -> ()
     gpu.return
@@ -24,7 +34,7 @@ gpu.module @device {
     gpu.return
   }
 
-  // CHECK-LABEL: llvm.func @llvm_helper()
+  // CHECK-LABEL: llvm.func @llvm_helper() attributes {convergent}
   llvm.func @llvm_helper() {
     // CHECK: llvm.call @shmemg_my_pe() {convergent}
     %pe = openshmem.shmemg.my_pe() : () -> i32

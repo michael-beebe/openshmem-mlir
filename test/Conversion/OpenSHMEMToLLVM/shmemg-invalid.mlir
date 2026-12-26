@@ -78,3 +78,19 @@ llvm.func @kernel_as_callee() attributes {openshmem.device} {
   openshmem.shmemg.quiet() : () -> ()
   llvm.return
 }
+// -----
+llvm.func @shmemg_free(!llvm.ptr {llvm.byval = i32, llvm.noundef})
+llvm.func @byval(%p: !llvm.ptr) {
+  // expected-error@+2 {{incompatible declaration for @shmemg_free}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.free'}}
+  openshmem.shmemg.free(%p) : (!llvm.ptr) -> ()
+  llvm.return
+}
+// -----
+llvm.func @shmemg_uchar_g(!llvm.ptr, i32) -> (i8 {llvm.noundef})
+llvm.func @missing_extension(%p: !llvm.ptr, %pe: i32) attributes {openshmem.device} {
+  // expected-error@+2 {{incompatible declaration for @shmemg_uchar_g}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.shmemg.g'}}
+  %r = openshmem.shmemg.g(%p, %pe) {kind = "uchar"} : (!llvm.ptr, i32) -> i8
+  llvm.return
+}

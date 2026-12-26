@@ -24,6 +24,8 @@
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -79,6 +81,9 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
 
     // Configure conversion target
     target.addLegalDialect<LLVM::LLVMDialect>();
+    // Outlined helpers and their callers may acquire convergence before
+    // their own lowering to LLVM.
+    target.addLegalOp<func::FuncOp, func::CallOp, gpu::GPUFuncOp>();
     target.addIllegalDialect<openshmem::OpenSHMEMDialect>();
 
     // Populate conversion patterns

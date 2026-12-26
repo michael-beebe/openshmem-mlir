@@ -41,6 +41,11 @@ before LLVM lowering so declarations land in the GPU module. Elsewhere use
 `openshmem.device` and compile for the device image. The marker does not
 launch a kernel or initialize a runtime.
 
+Run `convert-openshmem-to-llvm` after outlining and before lowering `func`
+and GPU helpers to LLVM. It marks device calls and their direct callers
+convergent. For indirect calls or callers outside the module, preserve
+convergence at the call site and on the enclosing functions.
+
 ```mlir
 llvm.func @allocate(%bytes: i64) -> !llvm.ptr {
   %p = openshmem.shmemg.malloc(%bytes) : (i64) -> !llvm.ptr

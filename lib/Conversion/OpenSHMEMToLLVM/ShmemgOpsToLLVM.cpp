@@ -3,7 +3,9 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/OpenSHMEM/IR/ShmemgOps.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/SetVector.h"
 
 using namespace mlir;
 
@@ -46,6 +48,55 @@ ArrayAttr extensions(Builder &b, TypeRange types, StringRef kind) {
   return attrs.empty() ? ArrayAttr() : b.getArrayAttr(attrs);
 }
 
+// Keep noundef on the declaration, but only emit required ABI extensions
+// on the call. LLVM verifies the dictionary count against the function type.
+bool compatibleAttrs(ArrayAttr actual, ArrayAttr required) {
+  if (actual == required)
+    return true;
+  if (!actual || (required && actual.size() != required.size()))
+    return false;
+  for (auto [i, attr] : llvm::enumerate(actual)) {
+    NamedAttrList attrs(cast<DictionaryAttr>(attr));
+    Attribute noUndef = attrs.erase(LLVM::LLVMDialect::getNoUndefAttrName());
+    if (noUndef && !isa<UnitAttr>(noUndef))
+      return false;
+    if (required ? attrs.getDictionary(actual.getContext()) != required[i]
+                 : !attrs.empty())
+      return false;
+  }
+  return true;
+}
+
+// A convergent runtime call must not be moved across divergent control flow
+// by moving a call to its enclosing helper. Follow only direct symbol uses.
+LogicalResult propagateConvergence(Operation *op, Operation *symbols,
+                                   ConversionPatternRewriter &rewriter) {
+  llvm::SmallSetVector<Operation *, 8> functions;
+  functions.insert(op->getParentOfType<FunctionOpInterface>());
+  auto mark = [&](Operation *target) {
+    if (!target->hasAttr("convergent"))
+      rewriter.modifyOpInPlace(target, [&] {
+        target->setAttr("convergent", rewriter.getUnitAttr());
+      });
+  };
+  for (size_t i = 0; i < functions.size(); ++i) {
+    Operation *func = functions[i];
+    mark(func);
+    auto uses = SymbolTable::getSymbolUses(func, symbols);
+    if (!uses)
+      return op->emitOpError("cannot determine direct callers for convergence");
+    for (const auto &use : *uses) {
+      auto call = dyn_cast<CallOpInterface>(use.getUser());
+      if (!call || call.resolveCallable() != func)
+        continue;
+      mark(call);
+      if (auto caller = call->getParentOfType<FunctionOpInterface>())
+        functions.insert(caller);
+    }
+  }
+  return success();
+}
+
 struct ShmemgLowering : ConversionPattern {
   ShmemgLowering(MLIRContext *context, StringRef name, unsigned requiredOperands,
                  bool host)
@@ -85,7 +136,8 @@ struct ShmemgLowering : ConversionPattern {
     if (Operation *symbol = SymbolTable::lookupSymbolIn(symbols, name)) {
       func = dyn_cast<LLVM::LLVMFuncOp>(symbol);
       if (!isRuntimeDeclaration(func, host) || func.getFunctionType() != type ||
-          func.getArgAttrsAttr() != args || func.getResAttrsAttr() != results ||
+          !compatibleAttrs(func.getArgAttrsAttr(), args) ||
+          !compatibleAttrs(func.getResAttrsAttr(), results) ||
           func.getMemoryEffectsAttr() || func.getWillReturnAttr() ||
           !hasCompatiblePassthrough(func))
         return op->emitOpError("incompatible declaration for @") << name
@@ -102,6 +154,8 @@ struct ShmemgLowering : ConversionPattern {
       if (results)
         func.setResAttrsAttr(results);
     }
+    if (!host && failed(propagateConvergence(op, symbols, rewriter)))
+      return failure();
     auto call = rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, func, operands);
     call.setConvergent(!host);
     if (args)

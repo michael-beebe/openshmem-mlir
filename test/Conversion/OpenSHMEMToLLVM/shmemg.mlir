@@ -3,6 +3,9 @@
 // CHECK-DAG: llvm.func @shmemg_ctx_uint64_atomic_compare_swap_nbi(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i32) attributes {convergent}
 // CHECK-DAG: llvm.func @shmemg_uchar_g(!llvm.ptr, i32) -> (i8 {llvm.zeroext})
 // CHECK-DAG: llvm.func @shmemg_malloc(i64) -> !llvm.ptr
+// CHECK-DAG: llvm.func @shmemg_uint8_g(!llvm.ptr {llvm.noundef}, i32) -> (i8 {llvm.noundef, llvm.zeroext})
+llvm.func @shmemg_free(!llvm.ptr) attributes {arg_attrs = [{}]}
+llvm.func @shmemg_uint8_g(!llvm.ptr {llvm.noundef}, i32) -> (i8 {llvm.noundef, llvm.zeroext})
 
 // CHECK-LABEL: llvm.func @heap
 llvm.func @heap(%n: i64) {
@@ -36,8 +39,10 @@ llvm.func @thread(%ctx: !llvm.ptr, %out: !llvm.ptr, %dst: !llvm.ptr,
       {kind = "uint64"} : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i32) -> ()
   // CHECK: llvm.call @shmemg_ctx_quiet(%arg0)
   openshmem.shmemg.quiet(%ctx) : (!llvm.ptr) -> ()
-  // CHECK: llvm.call @shmemg_uchar_g(%arg6, %arg5) {{.*}}llvm.zeroext
+  // CHECK: llvm.call @shmemg_uchar_g(%arg6, %arg5) {convergent} : (!llvm.ptr, i32) -> (i8 {llvm.zeroext})
   %x = openshmem.shmemg.g(%src, %pe) {kind = "uchar"} : (!llvm.ptr, i32) -> i8
+  // CHECK: llvm.call @shmemg_uint8_g(%arg6, %arg5) {convergent} : (!llvm.ptr, i32) -> (i8 {llvm.zeroext})
+  %y = openshmem.shmemg.g(%src, %pe) {kind = "uint8"} : (!llvm.ptr, i32) -> i8
   llvm.return
 }
 
