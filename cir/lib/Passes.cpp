@@ -27,6 +27,7 @@
 #include "clang/CIR/Dialect/Passes.h"
 #include "clang/CIR/Passes.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
@@ -55,6 +56,18 @@ namespace {
 struct PrepareBridges : PassWrapper<PrepareBridges, OperationPass<ModuleOp>> {
   void runOnOperation() override {
     IRRewriter rewriter(&getContext());
+    // Older producers gave queries a CIR result. Use the same i32 boundary
+    // as newly recognized calls before converting their CIR users.
+    auto cInt = ::cir::IntType::get(&getContext(), 32, true);
+    getOperation().walk([&](Operation *op) {
+      if (!isa<MyPeOp, NPesOp>(op) || op->getResult(0).getType() != cInt)
+        return;
+      Value result = op->getResult(0);
+      result.setType(rewriter.getI32Type());
+      rewriter.setInsertionPointAfter(op);
+      auto bridge = rewriter.create<CIRBridgeOp>(op->getLoc(), cInt, result);
+      result.replaceAllUsesExcept(bridge.getOutput(), bridge);
+    });
     getOperation().walk([&](UnrealizedConversionCastOp cast) {
       if (cast->getNumOperands() != 1 || cast->getNumResults() != 1)
         return;
@@ -221,13 +234,51 @@ static OpenSHMEMAPICategory classifyCIRRewrite(StringRef functionName) {
 }
 
 OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
+  using Category = OpenSHMEMAPICategory;
   // Recognition also annotates APIs without a CIR conversion pattern.
   if (functionName == "shmem_calloc" || functionName == "shmem_realloc" ||
       functionName == "shmem_align")
     return OpenSHMEMAPICategory::Memory;
   if (functionName == "shmem_barrier")
     return OpenSHMEMAPICategory::Synchronization;
-  return classifyCIRRewrite(functionName);
+  auto category = classifyCIRRewrite(functionName);
+  if (category != Category::Unknown || !functionName.consume_front("shmem_"))
+    return category;
+
+  // Match a complete type or width, not arbitrary names containing "_put".
+  functionName.consume_front("ctx_");
+  auto [type, op] = functionName.split('_');
+  static constexpr StringRef types[] = {
+      "float", "double", "longdouble", "char", "schar", "uchar", "short",
+      "ushort", "int", "uint", "long", "ulong", "longlong", "ulonglong",
+      "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64",
+      "uint64", "size", "ptrdiff", "complexf", "complexd"};
+  if (!llvm::is_contained(types, type)) {
+    if (type.consume_front("broadcast") || type.consume_front("collect") ||
+        type.consume_front("fcollect"))
+      return op.empty() && (type == "32" || type == "64" || type == "mem")
+                 ? Category::Collectives
+                 : Category::Unknown;
+    bool put = type.consume_front("put");
+    if (!put && !type.consume_front("get"))
+      return Category::Unknown;
+    if (!op.empty() && op != "nbi" &&
+        !(put && (op == "signal" || op == "signal_nbi")))
+      return Category::Unknown;
+    return llvm::StringSwitch<Category>(type)
+        .Cases("8", "16", "32", "64", "128", Category::RMA)
+        .Case("mem", Category::RMA)
+        .Default(Category::Unknown);
+  }
+  if (op == "atomic_and")
+    return Category::Atomics;
+  if (op == "put_signal" || op == "put_signal_nbi")
+    return Category::RMA;
+  if (op.starts_with("atomic_") || op.ends_with("_reduce") ||
+      op == "broadcast" || op == "collect" || op == "fcollect" ||
+      op == "put" || op == "get" || op == "put_nbi" || op == "get_nbi")
+    return classifyCIRRewrite(("shmem_" + op).str());
+  return Category::Unknown;
 }
 
 StringRef getOpenSHMEMDialectOpName(StringRef apiFunction) {

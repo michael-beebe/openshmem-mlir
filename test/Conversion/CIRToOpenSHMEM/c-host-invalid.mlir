@@ -1,6 +1,16 @@
 // RUN: shmem-mlir-opt %s --convert-cir-to-openshmem --split-input-file --verify-diagnostics
 
 !s = !cir.int<s, 32>
+module attributes {cir.triple = "riscv64-unknown-linux-gnu"} {
+  cir.func private @shmem_n_pes() -> !s
+  cir.func @query_only() -> !s {
+    // expected-error@+1 {{unsupported OpenSHMEM host target}}
+    %size = cir.call @shmem_n_pes() : () -> !s
+    cir.return %size : !s
+  }
+}
+// -----
+!s = !cir.int<s, 32>
 !p = !cir.ptr<!s>
 !n = !cir.int<u, 64>
 module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64"} {

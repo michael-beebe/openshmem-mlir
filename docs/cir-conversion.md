@@ -52,7 +52,8 @@ made `cir.call` dynamically illegal using substring and suffix tests.
 The [registered patterns](../cir/lib/Rewriters/RewriteOpenSHMEMCalls.cpp)
 matched narrower spellings. A typed name could therefore require a rewrite
 that no pattern implemented. The separate `--openshmem-recognition` pass
-walks `func.call`, not `cir.call`; it is not a prerequisite.
+walks `func.call`, not `cir.call`. It can annotate typed and sized APIs
+such as `shmem_float_get` and `shmem_put32` without requiring a CIR rewrite.
 
 **Implemented path.** The [Clang-independent table](../lib/Dialect/OpenSHMEM/IR/CABI.cpp)
 maps each exact external symbol to an operation, element kind, ordered
@@ -179,8 +180,10 @@ selected `shmem.h`. Confirm them against ordinary Clang LLVM IR for the
 same translation unit. Reject an ambiguous or unsupported ABI.
 The [ABI verifier](../lib/Dialect/OpenSHMEM/IR/CABI.cpp) supports
 little-endian GNU/Linux x86, x86-64 and AArch64 profiles with matching
-pointer size, alignment and index width. The paired runs below exercise
-x86-64 with a pointer team and 64-bit `size_t`, not every accepted ABI.
+pointer size, alignment and index width, and four-byte `int` alignment.
+Queries check any explicit target even without a typed transfer or reduction.
+The paired runs exercise x86-64 with a pointer team and 64-bit `size_t`,
+not every accepted ABI.
 
 - **P:** Check both pointees against `kind` before erasing types. Accept
   a writable destination and read-only source contract; check qualifiers
@@ -380,8 +383,8 @@ The last command requires a **new** output directory and two local CPU PEs.
 [test_cir_host.sh](../scripts/test_cir_host.sh) pins the project driver,
 checks its flags and passes explicit C paths to the end-to-end script.
 It runs the offset probe with `--ir-only`, checks the integer-team and
-legacy query IR, then builds HelloWorld, PingPong and MaxReduce. Each case
-has a subdirectory with numbered artifacts and a deliberate bypass
+legacy query IR from stages 2 and 3, then builds HelloWorld, PingPong and
+MaxReduce. Each case has a subdirectory with numbered artifacts and a deliberate bypass
 diagnostic. `opt -passes=verify` checks translated LLVM IR. `native.abi`
 and `converted.abi` compare runtime declarations and ordered call signatures,
 ignoring SSA names, operand values and `noundef`; the SSA and runtime

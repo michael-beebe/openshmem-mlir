@@ -117,6 +117,9 @@ LogicalResult checkHostCalls(ModuleOp module) {
         return WalkResult::interrupt();
       }
       typed = true;
+    } else if (sig->result == CResult::Int &&
+               failed(verifyCIntTarget(module, call))) {
+      return WalkResult::interrupt();
     }
     if (failed(checkCall(call, decl, *sig, bits, team)))
       return WalkResult::interrupt();

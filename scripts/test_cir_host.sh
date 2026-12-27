@@ -94,10 +94,13 @@ fixture=test/Conversion/CIRToOpenSHMEM/c-host.mlir
 "$check" "$fixture" --check-prefix=LLVM < "$out/uses.llvm.mlir"
 "$driver" "${fixture%.mlir}-invalid.mlir" --convert-cir-to-openshmem \
   --split-input-file --verify-diagnostics -o /dev/null
-"$driver" examples/3.hello_shmem.partial-llvm.mlir --convert-openshmem-to-llvm \
-  --reconcile-unrealized-casts -o "$out/legacy-queries.mlir"
-"$check" test/EndToEnd/HelloWorld/hello.check --check-prefix=LEGACY \
-  --implicit-check-not=unrealized_conversion_cast < "$out/legacy-queries.mlir"
+"$driver" examples/2.hello_shmem.openshmem.mlir --cir-to-llvm \
+  -o "$out/legacy.partial-llvm.mlir"
+for input in "$out/legacy.partial-llvm.mlir" examples/3.hello_shmem.partial-llvm.mlir; do
+  "$driver" "$input" --convert-openshmem-to-llvm --reconcile-unrealized-casts |
+    "$check" test/EndToEnd/HelloWorld/hello.check --check-prefix=LEGACY \
+      --implicit-check-not=unrealized_conversion_cast
+done
 run HelloWorld test/EndToEnd/HelloWorld/{hello_shmem.c,hello.check}
 run PingPong test/EndToEnd/PingPong/{ping_pong.c,ping.check}
 run MaxReduce test/EndToEnd/MaxReduce/{max_reduce.c,max.check}
