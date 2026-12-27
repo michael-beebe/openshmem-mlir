@@ -18,6 +18,7 @@
 #include "ShmemgOpsToLLVM.h"
 #include "SyncOpsToLLVM.h"
 #include "TeamOpsToLLVM.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
@@ -31,7 +32,6 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
-#include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
@@ -90,6 +90,12 @@ bool isHostDeclaration(LLVM::LLVMFuncOp func, LLVM::LLVMFunctionType type) {
   });
 }
 
+// Ask the loaded dialect for the exact legacy type without linking ClangIR.
+static bool isLegacyQueryResult(Type type) {
+  return type.getDialect().getNamespace() == "cir" &&
+         type == parseType("!cir.int<s, 32>", type.getContext());
+}
+
 template <typename Op>
 struct CHostLowering : ConvertOpToLLVMPattern<Op> {
   using ConvertOpToLLVMPattern<Op>::ConvertOpToLLVMPattern;
@@ -111,9 +117,8 @@ struct CHostLowering : ConvertOpToLLVMPattern<Op> {
                       ? Type(rewriter.getI32Type())
                       : LLVM::LLVMVoidType::get(rewriter.getContext());
     if (isa<MyPeOp, NPesOp>(op.getOperation())) {
-      // Legacy CIR producers still need a bridge from the C int result.
       Type actual = op->getResult(0).getType();
-      if (isa<BuiltinDialect>(actual.getDialect()) && actual != result)
+      if (actual != result && !isLegacyQueryResult(actual))
         return op.emitOpError("expected i32 query result, got ") << actual;
     }
     auto type = LLVM::LLVMFunctionType::get(

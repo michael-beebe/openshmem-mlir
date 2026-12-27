@@ -14,6 +14,20 @@ llvm.func @unused_wide_size() {
   llvm.return
 }
 // -----
+llvm.func @unused_pointer_pe() {
+  // expected-error@+2 {{expected i32 query result, got '!llvm.ptr'}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+  %unused = openshmem.my_pe : !llvm.ptr
+  llvm.return
+}
+// -----
+llvm.func @unused_pointer_size() {
+  // expected-error@+2 {{expected i32 query result, got '!llvm.ptr'}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.n_pes'}}
+  %unused = openshmem.n_pes : !llvm.ptr
+  llvm.return
+}
+// -----
 module attributes {llvm.target_triple = "nvptx64-nvidia-cuda"} {
   llvm.func @helper() -> i32 {
     // expected-error@+2 {{requires a host target}}

@@ -24,3 +24,9 @@ LLVM: llvm.call @shmem_finalize() {{.*}}loc(#[[END:loc[0-9]+]])
 
 LOC-DAG: #[[INIT]] = loc("{{.*}}hello_shmem.c":5:5)
 LOC-DAG: #[[END]] = loc("{{.*}}hello_shmem.c":14:5)
+
+LEGACY-LABEL: llvm.func @main(
+LEGACY: %[[PE:[0-9]+]] = llvm.call @shmem_my_pe() : () -> i32
+LEGACY-NEXT: llvm.store %[[PE]],
+LEGACY: %[[SIZE:[0-9]+]] = llvm.call @shmem_n_pes() : () -> i32
+LEGACY-NEXT: llvm.store %[[SIZE]],
