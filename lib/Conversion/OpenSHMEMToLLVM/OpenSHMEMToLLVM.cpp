@@ -96,6 +96,8 @@ struct CHostLowering : ConvertOpToLLVMPattern<Op> {
   LogicalResult
   matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (failed(verifyHostPlacement(op)))
+      return failure();
     auto module = op->template getParentOfType<ModuleOp>();
     StringRef kind;
     if (op->getNumOperands())

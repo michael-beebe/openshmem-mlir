@@ -19,8 +19,7 @@
 using namespace mlir;
 using namespace mlir::openshmem;
 
-static LogicalResult verifyHostCall(Operation *op, StringRef kind, Value count,
-                                    Value team = {}) {
+LogicalResult openshmem::verifyHostPlacement(Operation *op) {
   auto func = op->getParentOfType<FunctionOpInterface>();
   if (!func || op->getParentOfType<gpu::LaunchOp>() ||
       isDeviceFunction(func) || isa<gpu::GPUFuncOp>(func) ||
@@ -31,6 +30,13 @@ static LogicalResult verifyHostCall(Operation *op, StringRef kind, Value count,
   if (auto caller = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation());
       caller && caller.getCConv() != LLVM::CConv::C)
     return op->emitOpError("requires a host function with C calling convention");
+  return success();
+}
+
+static LogicalResult verifyHostCall(Operation *op, StringRef kind, Value count,
+                                    Value team = {}) {
+  if (failed(verifyHostPlacement(op)))
+    return failure();
   if (!lookupCSignature(op->getName().getStringRef(), kind))
     return op->emitOpError("unsupported C kind '") << kind << "'";
   for (NamedAttribute attr : op->getDiscardableAttrs())

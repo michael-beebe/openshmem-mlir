@@ -9,10 +9,14 @@
 #ifndef MLIR_DIALECT_OPENSHMEM_IR_CABI_H
 #define MLIR_DIALECT_OPENSHMEM_IR_CABI_H
 
+#include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 
-namespace mlir::openshmem {
+namespace mlir {
+class Operation;
+
+namespace openshmem {
 
 inline constexpr llvm::StringLiteral cABIAttrName = "openshmem.c_abi";
 inline constexpr llvm::StringLiteral sizeTBitsKey = "size_t_bits";
@@ -34,6 +38,10 @@ const CSignature *lookupCSignature(llvm::StringRef symbol);
 const CSignature *lookupCSignature(llvm::StringRef operation,
                                    llvm::StringRef kind);
 
-} // namespace mlir::openshmem
+/// Check the enclosing execution context independently of typed ABI metadata.
+LogicalResult verifyHostPlacement(Operation *op);
+
+} // namespace openshmem
+} // namespace mlir
 
 #endif

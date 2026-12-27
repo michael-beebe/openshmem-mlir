@@ -1,5 +1,31 @@
 // RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --split-input-file --verify-diagnostics
 
+llvm.func @device_query() attributes {openshmem.device} {
+  // expected-error@+2 {{requires a host function}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+  %pe = openshmem.my_pe : i32
+  llvm.return
+}
+// -----
+func.func @launch() {
+  %one = arith.constant 1 : index
+  gpu.launch blocks(%bx, %by, %bz) in (%gx = %one, %gy = %one, %gz = %one)
+             threads(%tx, %ty, %tz) in (%sx = %one, %sy = %one, %sz = %one) {
+    // expected-error@+2 {{requires a host function}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.barrier_all'}}
+    openshmem.barrier_all
+    gpu.terminator
+  }
+  return
+}
+// -----
+llvm.func @device_region() attributes {openshmem.device} {
+  // expected-error@+2 {{requires a host function}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.region'}}
+  openshmem.region {}
+  llvm.return
+}
+// -----
 llvm.func @shmem_my_pe() -> i64
 llvm.func @query() {
   // expected-error@+2 {{incompatible declaration for @shmem_my_pe}}
