@@ -76,7 +76,7 @@ run() {
   signatures "$dir/native.ll" > "$dir/native.abi"
   signatures "$ir" > "$dir/converted.abi"
   diff -u "$dir/native.abi" "$dir/converted.abi"
-  if [[ $name == offset || $name == MaxReduce ]]; then
+  if [[ $name != HelloWorld ]]; then
     "$llvm/bin/opt" -S -passes=mem2reg "$ir" | "$check" "$checks" --check-prefix=IR
   fi
   if [[ $name != offset ]]; then

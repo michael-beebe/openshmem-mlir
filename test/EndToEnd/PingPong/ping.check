@@ -65,3 +65,11 @@ LLVM-NEXT: llvm.br ^[[JOIN]]
 LLVM-NEXT: ^[[JOIN]]:
 LLVM: llvm.call @shmem_finalize()
 LLVM: llvm.load %[[NPES]]
+
+IR-LABEL: @main(
+IR: store i32 42, ptr %[[VALUE:[0-9]+]],
+IR: store i32 -2, ptr %[[REPLY:[0-9]+]],
+IR: call void @shmem_int_put(ptr @slot, ptr %[[VALUE]], i64 1, i32 1)
+IR: store i32 43, ptr @slot,
+IR: call void @shmem_int_get(ptr %[[REPLY]], ptr @slot, i64 1, i32 1)
+IR: load i32, ptr %[[REPLY]],
