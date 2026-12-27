@@ -8,18 +8,14 @@
 //
 // Thin registrar for CIR -> OpenSHMEM conversion patterns. Concrete pattern
 // implementations are split by category into separate translation units
-// (RewriteSetup.cpp, RewriteMemory.cpp, RewriteSync.cpp). This file exposes a
-// single entry point used to populate all CIR->OpenSHMEM patterns.
+// (RewriteHostCalls.cpp, RewriteMemory.cpp, RewriteSync.cpp). This file exposes
+// a single entry point used to populate all CIR->OpenSHMEM patterns.
 //
 //===----------------------------------------------------------------------===//
 
-#include "OpenSHMEMCIR/OpenSHMEMCIR.h"
+#include "Utils.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/DialectConversion.h" // for RewritePatternSet
-
-// Declarations for category registration functions implemented in separate
-// translation units. These will be defined in the corresponding translation
-// units (RewriteSetup.cpp, RewriteMemory.cpp, RewriteSync.cpp).
 
 namespace mlir {
 namespace openshmem {
@@ -27,7 +23,6 @@ namespace cir {
 
 // Forward declarations for the category registration functions implemented
 // in separate translation units.
-void populateCIRToOpenSHMEMSetupPatterns(RewritePatternSet &patterns);
 void populateCIRToOpenSHMEMMemoryPatterns(RewritePatternSet &patterns);
 void populateCIRToOpenSHMEMSyncPatterns(RewritePatternSet &patterns);
 void populateCIRToOpenSHMEMTeamPatterns(RewritePatternSet &patterns);
@@ -38,7 +33,7 @@ void populateCIRToOpenSHMEMPt2ptSyncPatterns(RewritePatternSet &patterns);
 void populateCIRToOpenSHMEMAtomicPatterns(RewritePatternSet &patterns);
 
 void populateCIRToOpenSHMEMConversionPatterns(RewritePatternSet &patterns) {
-  populateCIRToOpenSHMEMSetupPatterns(patterns);
+  populateHostCallPatterns(patterns);
   populateCIRToOpenSHMEMMemoryPatterns(patterns);
   populateCIRToOpenSHMEMSyncPatterns(patterns);
   populateCIRToOpenSHMEMTeamPatterns(patterns);

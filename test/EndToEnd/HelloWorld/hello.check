@@ -1,0 +1,26 @@
+CIR-LABEL: cir.func {{.*}}@main(
+CIR: cir.call @shmem_init() {{.*}}loc(#[[INIT:loc[0-9]+]])
+CIR: cir.call @shmem_my_pe()
+CIR: cir.call @shmem_n_pes()
+CIR: cir.call @printf(
+CIR: cir.call @shmem_barrier_all()
+CIR: cir.call @shmem_finalize() {{.*}}loc(#[[END:loc[0-9]+]])
+
+REWRITE-LABEL: @main(
+REWRITE: openshmem.init loc(#[[INIT:loc[0-9]+]])
+REWRITE: openshmem.my_pe : i32
+REWRITE: openshmem.n_pes : i32
+REWRITE: call @printf(
+REWRITE: openshmem.barrier_all
+REWRITE: openshmem.finalize loc(#[[END:loc[0-9]+]])
+
+LLVM-LABEL: llvm.func @main(
+LLVM: llvm.call @shmem_init() {{.*}}loc(#[[INIT:loc[0-9]+]])
+LLVM: llvm.call @shmem_my_pe()
+LLVM: llvm.call @shmem_n_pes()
+LLVM: llvm.call @printf(
+LLVM: llvm.call @shmem_barrier_all()
+LLVM: llvm.call @shmem_finalize() {{.*}}loc(#[[END:loc[0-9]+]])
+
+LOC-DAG: #[[INIT]] = loc("{{.*}}hello_shmem.c":5:5)
+LOC-DAG: #[[END]] = loc("{{.*}}hello_shmem.c":14:5)

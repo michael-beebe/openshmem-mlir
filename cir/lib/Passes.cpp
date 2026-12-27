@@ -15,14 +15,20 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
+#include "clang/CIR/Dialect/Passes.h"
+#include "clang/CIR/Passes.h"
 
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
 #include <memory>
 
@@ -34,15 +40,6 @@
 using namespace mlir;
 using namespace mlir::openshmem;
 
-// Forward declaration from Rewriters
-namespace mlir {
-namespace openshmem {
-namespace cir {
-void populateCIRToOpenSHMEMConversionPatterns(RewritePatternSet &patterns);
-}
-} // namespace openshmem
-} // namespace mlir
-
 namespace mlir {
 namespace openshmem {
 namespace cir {
@@ -52,23 +49,75 @@ namespace cir {
 #define GEN_PASS_DEF_OPENSHMEMCIROPTIMIZATION
 #include "OpenSHMEMCIR/Passes.h.inc"
 
+namespace {
+// Direct lowering marks the builtin dialect illegal. Keep one-to-one
+// materializations registered while ClangIR converts their producers and users.
+struct PrepareBridges : PassWrapper<PrepareBridges, OperationPass<ModuleOp>> {
+  void runOnOperation() override {
+    IRRewriter rewriter(&getContext());
+    getOperation().walk([&](UnrealizedConversionCastOp cast) {
+      if (cast->getNumOperands() != 1 || cast->getNumResults() != 1)
+        return;
+      Value input = cast.getOperand(0);
+      Value output = cast.getResult(0);
+      if (lowerHostScalar(output.getType()) != input.getType() &&
+          lowerHostScalar(input.getType()) != output.getType()) {
+        cast.emitOpError("unsupported CIR type conversion");
+        return signalPassFailure();
+      }
+      rewriter.setInsertionPoint(cast);
+      rewriter.replaceOpWithNewOp<CIRBridgeOp>(cast, output.getType(), input);
+    });
+    // ClangIR 21's return pattern has no type converter. A directly returned
+    // status already has its LLVM type on the input side of the bridge.
+    getOperation().walk([&](::cir::ReturnOp ret) {
+      if (!ret->getNumOperands())
+        return;
+      auto bridge = ret->getOperand(0).getDefiningOp<CIRBridgeOp>();
+      if (bridge && lowerHostScalar(bridge.getOutput().getType()) ==
+                        bridge.getInput().getType()) {
+        rewriter.setInsertionPoint(ret);
+        rewriter.replaceOpWithNewOp<LLVM::ReturnOp>(ret, bridge.getInput());
+      }
+    });
+  }
+};
+
+struct ResolveBridges : PassWrapper<ResolveBridges, OperationPass<ModuleOp>> {
+  void runOnOperation() override {
+    IRRewriter rewriter(&getContext());
+    getOperation().walk([&](CIRBridgeOp bridge) {
+      rewriter.setInsertionPoint(bridge);
+      rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
+          bridge, bridge.getOutput().getType(), bridge.getInput());
+    });
+    SmallVector<UnrealizedConversionCastOp> casts, remaining;
+    getOperation().walk(
+        [&](UnrealizedConversionCastOp op) { casts.push_back(op); });
+    reconcileUnrealizedCasts(casts, &remaining);
+    if (!remaining.empty()) {
+      remaining.front().emitOpError("unresolved CIR type conversion");
+      signalPassFailure();
+    }
+  }
+};
+} // namespace
+
+void populateCIRToLLVMPipeline(OpPassManager &pm) {
+  populateCIRPreLoweringPasses(pm);
+  pm.addPass(std::make_unique<PrepareBridges>());
+  pm.addPass(::cir::direct::createConvertCIRToLLVMPass());
+  pm.addPass(std::make_unique<ResolveBridges>());
+}
+
 //===----------------------------------------------------------------------===//
 // OpenSHMEM API Recognition Utilities
 //===----------------------------------------------------------------------===//
 
 /// Map of OpenSHMEM API function names to their categories and properties.
 static const llvm::StringMap<OpenSHMEMAPICategory> openSHMEMAPIMap = {
-    // Setup operations
-    {"shmem_init", OpenSHMEMAPICategory::Setup},
-    {"shmem_finalize", OpenSHMEMAPICategory::Setup},
-    {"shmem_my_pe", OpenSHMEMAPICategory::Setup},
-    {"shmem_n_pes", OpenSHMEMAPICategory::Setup},
-
     // Memory management
     {"shmem_malloc", OpenSHMEMAPICategory::Memory},
-    {"shmem_calloc", OpenSHMEMAPICategory::Memory},
-    {"shmem_realloc", OpenSHMEMAPICategory::Memory},
-    {"shmem_align", OpenSHMEMAPICategory::Memory},
     {"shmem_free", OpenSHMEMAPICategory::Memory},
 
     // RMA operations
@@ -87,16 +136,6 @@ static const llvm::StringMap<OpenSHMEMAPICategory> openSHMEMAPIMap = {
     {"shmem_ctx_put_nbi", OpenSHMEMAPICategory::RMA},
     {"shmem_ctx_get_nbi", OpenSHMEMAPICategory::RMA},
 
-    // Atomics
-    {"shmem_atomic_fetch", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_set", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_add", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_inc", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_swap", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_compare_swap", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_fetch_add", OpenSHMEMAPICategory::Atomics},
-    {"shmem_atomic_fetch_inc", OpenSHMEMAPICategory::Atomics},
-
     // Collectives
     {"shmem_broadcast", OpenSHMEMAPICategory::Collectives},
     {"shmem_collect", OpenSHMEMAPICategory::Collectives},
@@ -112,8 +151,6 @@ static const llvm::StringMap<OpenSHMEMAPICategory> openSHMEMAPIMap = {
     {"shmem_xor_reduce", OpenSHMEMAPICategory::Collectives},
 
     // Synchronization
-    {"shmem_barrier_all", OpenSHMEMAPICategory::Synchronization},
-    {"shmem_barrier", OpenSHMEMAPICategory::Synchronization},
     {"shmem_quiet", OpenSHMEMAPICategory::Synchronization},
 
     // Teams
@@ -127,6 +164,7 @@ static const llvm::StringMap<OpenSHMEMAPICategory> openSHMEMAPIMap = {
 
     // Contexts
     {"shmem_ctx_create", OpenSHMEMAPICategory::Contexts},
+    {"shmem_ctx_get_team", OpenSHMEMAPICategory::Contexts},
     {"shmem_ctx_destroy", OpenSHMEMAPICategory::Contexts},
     {"shmem_team_create_ctx", OpenSHMEMAPICategory::Contexts},
 
@@ -149,69 +187,43 @@ static const llvm::StringMap<OpenSHMEMAPICategory> openSHMEMAPIMap = {
 };
 
 bool isOpenSHMEMAPICall(StringRef functionName) {
-  // Check exact matches first
-  if (openSHMEMAPIMap.count(functionName))
-    return true;
-
-  // Check for typed variants (e.g., shmem_int_put, shmem_float_get)
-  if (functionName.starts_with("shmem_") &&
-      (functionName.contains("_put") || functionName.contains("_get") ||
-       functionName.contains("_atomic") || functionName.contains("_reduce") ||
-       functionName.contains("_broadcast") ||
-       functionName.contains("_collect")))
-    return true;
-
-  // Check for sized variants (e.g., shmem_put32, shmem_get64)
-  if (functionName.starts_with("shmem_") &&
-      (functionName.ends_with("8") || functionName.ends_with("16") ||
-       functionName.ends_with("32") || functionName.ends_with("64") ||
-       functionName.ends_with("128")))
-    return true;
-
-  return false;
+  return classifyOpenSHMEMAPI(functionName) != OpenSHMEMAPICategory::Unknown;
 }
 
 OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
+  if (const auto *sig = lookupCSignature(functionName)) {
+    if (sig->operation == BarrierAllOp::getOperationName())
+      return OpenSHMEMAPICategory::Synchronization;
+    if (sig->operation == CMaxReduceOp::getOperationName())
+      return OpenSHMEMAPICategory::Collectives;
+    return sig->kind.empty() ? OpenSHMEMAPICategory::Setup
+                             : OpenSHMEMAPICategory::RMA;
+  }
   auto it = openSHMEMAPIMap.find(functionName);
   if (it != openSHMEMAPIMap.end())
     return it->second;
 
-  // For typed/sized variants, extract the base operation
-  if (functionName.starts_with("shmem_")) {
-    // Remove type prefixes (int_, float_, etc.)
-    StringRef baseName = functionName;
-    if (baseName.contains("_put"))
-      return OpenSHMEMAPICategory::RMA;
-    if (baseName.contains("_get"))
-      return OpenSHMEMAPICategory::RMA;
-    if (baseName.contains("_atomic"))
-      return OpenSHMEMAPICategory::Atomics;
-    if (baseName.contains("_reduce"))
-      return OpenSHMEMAPICategory::Collectives;
-    if (baseName.contains("_broadcast") || baseName.contains("_collect"))
-      return OpenSHMEMAPICategory::Collectives;
+  if (functionName.consume_front("shmem_atomic_") ||
+      functionName.consume_front("shmem_ctx_atomic_")) {
+    using Category = OpenSHMEMAPICategory;
+    return llvm::StringSwitch<Category>(functionName)
+        .Cases("set", "add", "inc", "or", "xor", Category::Atomics)
+        .Cases("fetch", "swap", "compare_swap", Category::Atomics)
+        .Cases("fetch_add", "fetch_inc", "fetch_and", "fetch_or", "fetch_xor",
+               Category::Atomics)
+        .Cases("fetch_nbi", "swap_nbi", "compare_swap_nbi", Category::Atomics)
+        .Cases("fetch_add_nbi", "fetch_inc_nbi", "fetch_and_nbi",
+               "fetch_or_nbi", "fetch_xor_nbi", Category::Atomics)
+        .Default(Category::Unknown);
   }
 
   return OpenSHMEMAPICategory::Unknown;
 }
 
 StringRef getOpenSHMEMDialectOpName(StringRef apiFunction) {
-  // Map API function names to dialect operation names
-  // Remove "shmem_" prefix and handle special cases
-  if (apiFunction.starts_with("shmem_")) {
-    StringRef opName = apiFunction.drop_front(6); // Remove "shmem_"
-
-    // Handle some special mappings
-    if (opName == "barrier_all")
-      return "barrier_all";
-    if (opName == "my_pe")
-      return "my_pe";
-    if (opName == "n_pes")
-      return "n_pes";
-
-    return opName;
-  }
-
+  if (const auto *sig = lookupCSignature(apiFunction))
+    return sig->operation.drop_front(StringRef("openshmem.").size());
+  apiFunction.consume_front("shmem_");
   return apiFunction;
 }
 
@@ -235,98 +247,32 @@ struct ConvertCIRToOpenSHMEMPass
     target.addLegalDialect<BuiltinDialect>();
     target.addLegalDialect<::cir::CIRDialect>();
 
-    // Mark OpenSHMEM API calls as illegal to force conversion
-    target.addDynamicallyLegalOp<::cir::CallOp>([](::cir::CallOp callOp) {
-      auto callee = callOp.getCallee();
-      if (!callee)
-        return true;
-      return !isOpenSHMEMAPICall(callee.value());
-    });
+    if (failed(checkHostCalls(module)))
+      return signalPassFailure();
+
+    auto selected = [](::cir::CallOp call) {
+      if (!call.getCallee() || !isOpenSHMEMAPICall(*call.getCallee()))
+        return false;
+      auto func = SymbolTable::lookupNearestSymbolFrom<::cir::FuncOp>(
+          call, call.getCalleeAttr());
+      return func && func.isDeclaration();
+    };
+    target.addDynamicallyLegalOp<::cir::CallOp>(
+        [&](::cir::CallOp call) { return !selected(call); });
 
     // Set up rewrite patterns
     RewritePatternSet patterns(context);
     populateCIRToOpenSHMEMConversionPatterns(patterns);
 
     // Apply the conversion
-    if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
-      signalPassFailure();
-    }
-
-    // Post-processing: Wrap init/finalize pairs in openshmem.region
-    module.walk([&](::cir::FuncOp funcOp) {
-      if (funcOp.getBody().empty())
-        return;
-
-      Block &bodyBlock = funcOp.getBody().front();
-
-      // Find init and finalize ops
-      openshmem::InitOp initOp = nullptr;
-      openshmem::FinalizeOp finalizeOp = nullptr;
-
-      for (auto &op : bodyBlock) {
-        if (auto init = dyn_cast<openshmem::InitOp>(&op))
-          initOp = init;
-        else if (auto finalize = dyn_cast<openshmem::FinalizeOp>(&op))
-          finalizeOp = finalize;
-      }
-
-      if (!initOp || !finalizeOp)
-        return;
-
-      // Create region to wrap the code between init and finalize
-      OpBuilder builder(context);
-      builder.setInsertionPoint(initOp);
-      auto regionOp = builder.create<openshmem::Region>(initOp.getLoc());
-      Block *regionBlock = builder.createBlock(&regionOp.getBody());
-
-      // Move all operations between init and finalize into the region
-      bool insideRegion = false;
-      SmallVector<Operation *> opsToMove;
-
-      for (auto &op : bodyBlock) {
-        if (&op == initOp.getOperation()) {
-          insideRegion = true;
-          continue; // Skip init itself
-        }
-        if (&op == finalizeOp.getOperation()) {
-          insideRegion = false;
-          break; // Stop at finalize
-        }
-        if (insideRegion) {
-          opsToMove.push_back(&op);
-        }
-      }
-
-      // Move operations into the region
-      for (Operation *op : opsToMove) {
-        op->moveBefore(regionBlock, regionBlock->end());
-      }
-
-      // Add yield terminator to the region
-      builder.setInsertionPointToEnd(regionBlock);
-      builder.create<openshmem::YieldOp>(finalizeOp.getLoc());
-
-      // Erase init and finalize
-      initOp.erase();
-      finalizeOp.erase();
-    });
-
-    // Clean up unused CIR function declarations for OpenSHMEM API functions
-    // These are no longer needed after conversion and can cause symbol
-    // conflicts
-    SmallVector<Operation *> toErase;
-    module.walk([&](::cir::FuncOp funcOp) {
-      auto funcName = funcOp.getSymName();
-      if (isOpenSHMEMAPICall(funcName) && funcOp.isPrivate() &&
-          funcOp.getBody().empty()) {
-        // This is an unused OpenSHMEM API declaration, mark for removal
-        toErase.push_back(funcOp);
+    if (failed(applyPartialConversion(module, target, std::move(patterns))))
+      return signalPassFailure();
+    module.walk([&](::cir::CallOp call) {
+      if (selected(call)) {
+        call.emitOpError() << "unconverted call to @" << *call.getCallee();
+        signalPassFailure();
       }
     });
-
-    for (Operation *op : toErase) {
-      op->erase();
-    }
   }
 };
 

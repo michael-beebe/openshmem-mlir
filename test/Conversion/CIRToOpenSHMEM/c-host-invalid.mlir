@@ -1,0 +1,43 @@
+// RUN: shmem-mlir-opt %s --convert-cir-to-openshmem --split-input-file --verify-diagnostics
+
+!s = !cir.int<s, 32>
+!p = !cir.ptr<!s>
+!n = !cir.int<u, 64>
+module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64"} {
+  // expected-note@+1 {{declared here}}
+  cir.func private @shmem_uint_max_reduce(!s, !p, !p, !n) -> !s
+  cir.func @wrong_sign(%team: !s, %out: !p, %in: !p, %n: !n) {
+    // expected-error@+1 {{@shmem_uint_max_reduce: expected}}
+    %rc = cir.call @shmem_uint_max_reduce(%team, %out, %in, %n) : (!s, !p, !p, !n) -> !s
+    cir.return
+  }
+}
+// -----
+!s = !cir.int<s, 32>
+!p = !cir.ptr<!s>
+!n = !cir.int<u, 32>
+module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64"} {
+  // expected-note@+1 {{declared here}}
+  cir.func private @shmem_int_put(!p, !p, !n, !s)
+  cir.func @narrow_count(%d: !p, %s: !p, %n: !n, %pe: !s) {
+    // expected-error@+1 {{@shmem_int_put: expected}}
+    cir.call @shmem_int_put(%d, %s, %n, %pe) : (!p, !p, !n, !s) -> ()
+    cir.return
+  }
+}
+// -----
+// expected-note@+1 {{declared here}}
+cir.func private @shmem_init(!cir.int<s, 32>, ...)
+cir.func @variadic(%x: !cir.int<s, 32>) {
+  // expected-error@+1 {{@shmem_init: expected}}
+  cir.call @shmem_init(%x) : (!cir.int<s, 32>) -> ()
+  cir.return
+}
+// -----
+// expected-note@+1 {{declared here}}
+cir.func private @shmem_my_pe() -> !cir.int<s, 32>
+cir.func @calling_convention() {
+  // expected-error@+1 {{@shmem_my_pe: expected}}
+  %pe = cir.call @shmem_my_pe() {cconv = "fastcc"} : () -> !cir.int<s, 32>
+  cir.return
+}

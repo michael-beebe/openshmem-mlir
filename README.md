@@ -30,6 +30,14 @@ keep example artifacts up to date.
 - **Reference Outputs** – The `examples/` directory contains sequential
 	snapshots of the pipeline for a `hello_shmem` program.
 
+## Host C with ClangIR
+
+[CIR conversion](docs/cir-conversion.md) covers explicit setup, PE queries,
+barriers, `shmem_int_put`/`get` and signed and unsigned maximum reductions.
+Use `scripts/test_cir_host.sh PROJECT_BUILD LLVM_BUILD SOS_DIR NEW_OUTPUT_DIR`
+to check intermediate IR and compare the generated programs with native C on
+two local CPU PEs. The `examples/` snapshots predate explicit setup lowering.
+
 ## RaiderSHMEM GPU interface
 
 Use `shmem-mlir-opt --convert-openshmem-to-llvm` directly on MLIR. Host

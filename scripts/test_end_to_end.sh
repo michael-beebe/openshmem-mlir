@@ -36,6 +36,9 @@ Usage: ./${script_name} [options] [input_file]
 
 Options:
   --test <TestName>    Run a specific test by name (e.g., --test HelloWorld)
+  --sos-dir DIR        Use this SOS installation (requires oshcc)
+  --output-dir DIR     Create a fresh directory for numbered artifacts
+  --ir-only            Stop after LLVM IR translation
   --clean              Remove tmp/ directory before running
   --toolchain <id>     Select LLVM toolchain (upstream, incubator, or auto)
   --help, -h           Show this help message
@@ -52,10 +55,16 @@ EOF
 DO_CLEAN=0
 TEST_NAME_ARG=""
 INPUT_FILE_ARG=""
+runtime=""
+output=""
+ir_only=0
 TOOLCHAIN="${TOOLCHAIN:-incubator}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --sos-dir) runtime=$(realpath -e -- "$2"); shift 2 ;;
+    --output-dir) output=$2; shift 2 ;;
+    --ir-only) ir_only=1; shift ;;
     --clean)
       DO_CLEAN=1
       shift
@@ -153,7 +162,8 @@ LLC_BIN="${LLVM_BIN_DIR}/llc"
 
 CIR_TO_LLVM_TOOL="${CIR_TO_LLVM_TOOL:-}"
 if [[ -z "${CIR_TO_LLVM_TOOL}" ]]; then
-  if [[ -x "${SHMEM_MLIR_OPT}" ]] && "${SHMEM_MLIR_OPT}" --help 2>&1 | grep -q "cir-to-llvm"; then
+  if [[ -x "${SHMEM_MLIR_OPT}" ]] && help=$("${SHMEM_MLIR_OPT}" --help) &&
+      grep -qE '^[[:blank:]]+--cir-to-llvm[[:blank:]]' <<< "$help"; then
     CIR_TO_LLVM_TOOL="${SHMEM_MLIR_OPT}"
   else
     CIR_TO_LLVM_TOOL="${TC_CIR_OPT}"
@@ -176,7 +186,11 @@ fi
 
 # Paths
 SOS_VERSION="${SOS_VERSION:-v1.5.2}"
-SOS_DIR="${ROOT_DIR}/openshmem-runtime/SOS-${SOS_VERSION}"
+SOS_DIR="${runtime:-${ROOT_DIR}/openshmem-runtime/SOS-${SOS_VERSION}}"
+if [[ -n $runtime && ! -x $runtime/bin/oshcc ]]; then
+  echo "ERROR: Missing $runtime/bin/oshcc" >&2
+  exit 1
+fi
 
 # Check prerequisites
 if [[ ! -x "${CLANG_BIN}" ]]; then
@@ -277,10 +291,9 @@ BASENAME="$(basename "${INPUT_C}" .c)"
 DATE_STAMP="$(date +"%Y%m%d")"
 TIME_STAMP="$(date +"%H%M%S")"
 OUTPUT_DIR_NAME="${TEST_NAME}-${TOOLCHAIN}-${DATE_STAMP}-${TIME_STAMP}"
-OUTPUT_DIR="${ROOT_DIR}/tmp/${OUTPUT_DIR_NAME}"
-
-# Create output directory
-mkdir -p "${OUTPUT_DIR}"
+OUTPUT_DIR="${output:-${ROOT_DIR}/tmp/${OUTPUT_DIR_NAME}}"
+mkdir -p "$(dirname "$OUTPUT_DIR")"
+mkdir "$OUTPUT_DIR"
 
 echo "=== OpenSHMEM MLIR End-to-End Compilation Pipeline ==="
 echo ""
@@ -319,6 +332,7 @@ fi
   ${EXTRA_STEP2_FLAGS} \
   "${OUTPUT_DIR}/1.${BASENAME}.mlir" \
   --convert-cir-to-openshmem \
+  --mlir-print-debuginfo \
   -o "${OUTPUT_DIR}/2.${BASENAME}.openshmem.mlir"
 echo "  Generated: ${OUTPUT_DIR}/2.${BASENAME}.openshmem.mlir"
 echo ""
@@ -333,6 +347,7 @@ fi
   ${EXTRA_STEP3_FLAGS} \
   "${OUTPUT_DIR}/2.${BASENAME}.openshmem.mlir" \
   ${CIR_TO_LLVM_PASSES} \
+  --mlir-print-debuginfo \
   -o "${OUTPUT_DIR}/3.${BASENAME}.partial-llvm.mlir"
 echo "  Generated: ${OUTPUT_DIR}/3.${BASENAME}.partial-llvm.mlir"
 echo ""
@@ -342,6 +357,7 @@ echo "Step 4: Converting OpenSHMEM to LLVM..."
 "${SHMEM_MLIR_OPT}" \
   "${OUTPUT_DIR}/3.${BASENAME}.partial-llvm.mlir" \
   --convert-openshmem-to-llvm \
+  --mlir-print-debuginfo \
   -o "${OUTPUT_DIR}/4.${BASENAME}.llvm-with-casts.mlir"
 echo "  Generated: ${OUTPUT_DIR}/4.${BASENAME}.llvm-with-casts.mlir"
 echo ""
@@ -349,7 +365,6 @@ echo ""
 # Step 5: Reconcile unrealized casts
 echo "Step 5: Reconciling unrealized casts..."
 "${MLIR_OPT_BIN}" \
-  --allow-unregistered-dialect \
   "${OUTPUT_DIR}/4.${BASENAME}.llvm-with-casts.mlir" \
   --reconcile-unrealized-casts \
   -o "${OUTPUT_DIR}/5.${BASENAME}.llvm.mlir"
@@ -359,7 +374,6 @@ echo ""
 # Step 6: LLVM MLIR → LLVM IR
 echo "Step 6: LLVM MLIR → LLVM IR..."
 "${MLIR_TRANSLATE_BIN}" \
-  --allow-unregistered-dialect \
   --mlir-to-llvmir \
   "${OUTPUT_DIR}/5.${BASENAME}.llvm.mlir" \
   -o "${OUTPUT_DIR}/6.${BASENAME}.ll"
@@ -367,11 +381,14 @@ echo "  Generated: ${OUTPUT_DIR}/6.${BASENAME}.ll"
 echo ""
 
 # Step 7: LLVM IR → Assembly (requires OpenSHMEM runtime)
+if (( ir_only )); then
+  exit 0
+fi
 if [[ ${HAS_RUNTIME} -eq 1 ]]; then
   echo "Step 7: LLVM IR → Assembly..."
   
   # Compile LLVM IR to assembly
-  "${LLC_BIN}" \
+  "${LLC_BIN}" -relocation-model=pic \
     "${OUTPUT_DIR}/6.${BASENAME}.ll" \
     -o "${OUTPUT_DIR}/7.${BASENAME}.s"
   echo "  Generated: ${OUTPUT_DIR}/7.${BASENAME}.s"
@@ -379,7 +396,7 @@ if [[ ${HAS_RUNTIME} -eq 1 ]]; then
   
   # Step 8: Assembly → Object file
   echo "Step 8: Assembly → Object file..."
-  "${LLC_BIN}" \
+  "${LLC_BIN}" -relocation-model=pic \
     -filetype=obj \
     "${OUTPUT_DIR}/6.${BASENAME}.ll" \
     -o "${OUTPUT_DIR}/8.${BASENAME}.o"
