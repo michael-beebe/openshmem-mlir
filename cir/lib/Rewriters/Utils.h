@@ -13,11 +13,16 @@
 #ifndef OPENSHMEMCIR_REWRITERS_UTILS_H
 #define OPENSHMEMCIR_REWRITERS_UTILS_H
 
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
 
 namespace mlir {
 namespace openshmem {
 namespace cir {
+
+LogicalResult checkHostCalls(ModuleOp module);
+Type lowerHostScalar(Type type);
+void populateHostCallPatterns(RewritePatternSet &patterns);
 
 /// Populate patterns for converting CIR OpenSHMEM calls to OpenSHMEM dialect.
 void populateCIRToOpenSHMEMConversionPatterns(RewritePatternSet &patterns);

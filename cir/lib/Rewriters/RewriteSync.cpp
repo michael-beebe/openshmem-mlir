@@ -6,8 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Patterns for converting CIR sync-related OpenSHMEM calls (barrier_all,
-// quiet) to the OpenSHMEM dialect.
+// Barrier-all uses the checked host call rewriter.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,21 +27,6 @@ namespace mlir {
 namespace openshmem {
 namespace cir {
 
-/// Pattern to convert shmem_barrier_all() calls to openshmem.barrier_all
-struct ConvertShmemBarrierAllPattern : public OpRewritePattern<::cir::CallOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(::cir::CallOp callOp,
-                                PatternRewriter &rewriter) const override {
-    auto callee = callOp.getCallee();
-    if (!callee || callee.value() != "shmem_barrier_all")
-      return failure();
-
-    rewriter.replaceOpWithNewOp<openshmem::BarrierAllOp>(callOp);
-    return success();
-  }
-};
-
 /// Pattern to convert shmem_quiet() calls to openshmem.quiet
 struct ConvertShmemQuietPattern : public OpRewritePattern<::cir::CallOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -60,8 +44,7 @@ struct ConvertShmemQuietPattern : public OpRewritePattern<::cir::CallOp> {
 
 // Pattern registration for sync patterns
 void populateCIRToOpenSHMEMSyncPatterns(RewritePatternSet &patterns) {
-  patterns.add<ConvertShmemBarrierAllPattern, ConvertShmemQuietPattern>(
-      patterns.getContext());
+  patterns.add<ConvertShmemQuietPattern>(patterns.getContext());
 }
 
 } // namespace cir

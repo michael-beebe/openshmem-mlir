@@ -1,0 +1,85 @@
+CIR-LABEL: cir.func {{.*}}@main(
+CIR: cir.call @shmem_init()
+CIR: cir.call @shmem_my_pe()
+CIR: cir.call @shmem_n_pes()
+CIR: cir.call @shmem_barrier_all()
+CIR: cir.if
+CIR: cir.call @shmem_int_put(
+CIR: cir.call @shmem_barrier_all()
+CIR: cir.call @shmem_barrier_all()
+CIR: cir.if
+CIR: cir.call @shmem_int_get(
+CIR: cir.call @printf(
+CIR: cir.call @printf(
+CIR: cir.call @shmem_finalize()
+
+REWRITE-LABEL: @main(
+REWRITE: openshmem.init
+REWRITE: openshmem.my_pe : i32
+REWRITE: openshmem.n_pes : i32
+REWRITE: openshmem.barrier_all
+REWRITE: {{cir.if|llvm.cond_br}}
+REWRITE: openshmem.c_put({{.*}}) {kind = "int"}
+REWRITE: openshmem.barrier_all
+REWRITE: {{cir.if|llvm.cond_br}}
+REWRITE: {{cir|llvm}}.store
+REWRITE: openshmem.barrier_all
+REWRITE: {{cir.if|llvm.cond_br}}
+REWRITE: openshmem.c_get({{.*}}) {kind = "int"}
+REWRITE: call @printf(
+REWRITE: call @printf(
+REWRITE: openshmem.finalize
+
+LLVM-LABEL: llvm.func @main(
+LLVM: llvm.call @shmem_init()
+LLVM: %[[PE:[0-9]+]] = llvm.call @shmem_my_pe()
+LLVM: llvm.store %[[PE]], %[[ME:[0-9]+]]
+LLVM: %[[N:[0-9]+]] = llvm.call @shmem_n_pes()
+LLVM: llvm.store %[[N]], %[[NPES:[0-9]+]]
+LLVM: llvm.call @shmem_barrier_all()
+LLVM: %[[PUT_PE:[0-9]+]] = llvm.load %[[ME]]
+LLVM: %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i32)
+LLVM: %[[PUT_COND:[0-9]+]] = llvm.icmp "eq" %[[PUT_PE]], %[[ZERO]]
+LLVM: llvm.cond_br %[[PUT_COND]], ^[[PUT:bb[0-9]+]], ^[[AFTER_PUT:bb[0-9]+]]
+LLVM-NEXT: ^[[PUT]]:
+LLVM-NOT: {{\^bb[0-9]+:}}
+LLVM: llvm.call @shmem_int_put(
+LLVM-NEXT: llvm.br ^[[AFTER_PUT]]
+LLVM-NEXT: ^[[AFTER_PUT]]:
+LLVM: llvm.call @shmem_barrier_all()
+LLVM: llvm.cond_br
+LLVM: llvm.store
+LLVM: llvm.call @shmem_barrier_all()
+LLVM: %[[GET_PE:[0-9]+]] = llvm.load %[[ME]]
+LLVM: %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i32)
+LLVM: %[[GET_COND:[0-9]+]] = llvm.icmp "eq" %[[GET_PE]], %[[ZERO]]
+LLVM: llvm.cond_br %[[GET_COND]], ^[[GET:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+LLVM-NEXT: ^[[GET]]:
+LLVM-NOT: {{\^bb[0-9]+:}}
+LLVM: llvm.call @shmem_int_get(
+LLVM: llvm.call @printf(
+LLVM-NEXT: llvm.br ^[[JOIN:bb[0-9]+]]
+LLVM-NEXT: ^[[ELSE]]:
+LLVM: llvm.call @printf(
+LLVM-NEXT: llvm.br ^[[JOIN]]
+LLVM-NEXT: ^[[JOIN]]:
+LLVM: llvm.call @shmem_finalize()
+LLVM: llvm.load %[[NPES]]
+
+IR-LABEL: @main(
+IR: %[[ME:[0-9]+]] = call i32 @shmem_my_pe()
+IR: store i32 42, ptr %[[VALUE:[0-9]+]],
+IR: store i32 -2, ptr %[[REPLY:[0-9]+]],
+IR: call void @shmem_barrier_all()
+IR: call void @shmem_int_put(ptr @slot, ptr %[[VALUE]], i64 1, i32 1)
+IR: call void @shmem_barrier_all()
+IR: %[[IS_PE1:[0-9]+]] = icmp eq i32 %[[ME]], 1{{$}}
+IR-NEXT: br i1 %[[IS_PE1]], label %[[RESPOND:[0-9]+]], label %[[DONE:[0-9]+]]
+IR: {{^}}[[RESPOND]]:
+IR-NEXT: load i32, ptr @slot,
+IR-NEXT: store i32 43, ptr @slot,
+IR-NEXT: br label %[[DONE]]{{$}}
+IR: {{^}}[[DONE]]:
+IR: call void @shmem_barrier_all()
+IR: call void @shmem_int_get(ptr %[[REPLY]], ptr @slot, i64 1, i32 1)
+IR: load i32, ptr %[[REPLY]],

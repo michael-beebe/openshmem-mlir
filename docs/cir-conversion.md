@@ -2,10 +2,12 @@
 
 The prototype extends [shmem-mlir-opt](../tools/shmem-mlir-opt/shmem-mlir-opt.cpp)
 to represent OpenSHMEM calls explicitly in MLIR without changing the C
-program's behavior. Recognize direct host calls in ClangIR (CIR), keep
-their C types through conversion and emit the same runtime calls. This is
-a proposal, not a claim that the typed examples work today. No optimization,
-new runtime, GPU changes or full API coverage.
+program's behavior. It recognizes direct host calls in ClangIR (CIR),
+checks their C types before conversion and emits the same runtime calls.
+The [two-PE comparisons](#two-pe-comparisons) cover setup, typed integer
+RMA and signed and unsigned maximum reduction with SOS 1.5.2. This path
+does not introduce an optimization, new runtime, GPU changes or full API
+coverage.
 
 [Pipeline](#pipeline) | [Recognition](#recognition) | [Representation](#representation) |
 [Control flow](#control-flow) | [Examples](#examples) | [Validation](#validation) |
@@ -45,19 +47,21 @@ explicitly. Do not silently switch paths.
 
 ## Recognition
 
-**Today.** The [module pass](../cir/lib/Passes.cpp) makes `cir.call`
-dynamically illegal using a name map plus substring and suffix tests.
+**Why exact names?** The [module pass](../cir/lib/Passes.cpp) previously
+made `cir.call` dynamically illegal using substring and suffix tests.
 The [registered patterns](../cir/lib/Rewriters/RewriteOpenSHMEMCalls.cpp)
-match narrower spellings. A typed name can therefore require a rewrite
-that no pattern implements. The separate `--openshmem-recognition` pass
-walks `func.call`, not `cir.call`; it is not a prerequisite.
+matched narrower spellings. A typed name could therefore require a rewrite
+that no pattern implemented. The separate `--openshmem-recognition` pass
+walks `func.call`, not `cir.call`. It can annotate typed and sized APIs
+such as `shmem_float_get` and `shmem_put32` without requiring a CIR rewrite.
 
-**Proposed.** Define one Clang-independent table keyed by exact external
-symbol, with operation, element kind, ordered argument roles and result.
-Share it with lowering, which reuses the key as the runtime name.
-Keep CIR type inspection in `cir/`.
-Require a unique reverse mapping from operation and kind. Use the same
-lookup for preflight, dynamic legality and pattern dispatch:
+**Implemented path.** The [Clang-independent table](../lib/Dialect/OpenSHMEM/IR/CABI.cpp)
+maps each exact external symbol to an operation, element kind, ordered
+argument roles and result. Lowering reuses the key as the runtime name.
+A compile-time check requires a unique reverse mapping from operation and
+kind. The [CIR rewriter](../cir/lib/Rewriters/RewriteHostCalls.cpp) and the
+module pass use `lookupCSignature` for preflight, call selection and
+pattern dispatch:
 
 1. Resolve the direct callee in its symbol table. Match the emitted name,
    not the C macro: `shmem_put` expanding to `shmem_int_put` takes the
@@ -73,44 +77,46 @@ lookup for preflight, dynamic legality and pattern dispatch:
    unsupported calling conventions and mismatched types before indexing
    operands. Report the call location, symbol, expected and actual types
    and a note at the declaration when available.
-3. Make validated calls illegal until replaced in place. Leave other CIR
-   operations legal. Run partial conversion; on failure signal pass failure
-   **and return** before cleanup. Check no selected calls remain.
+3. Run partial conversion on the selected calls, including those in
+   unreachable blocks. Each must be replaced in place or the pass fails.
+   Other calls are not conversion roots.
    A fixture expecting a typed call must also prove it
    existed at stage 1; an unrecognized header alias is not a successful test.
 
 ### Declaration lifetime
 
-Today cleanup erases private bodyless matches without checking symbol uses.
-Instead retain selected declarations through stage 3 so ClangIR lowers the
-prototype, including any address-taken uses. Never erase definitions or
-declarations still referenced by aliases, globals or untouched calls. If
-cleanup is necessary, limit it to replaced declarations with proven empty
-symbol use lists; unknown use information means keep.
+The pass retains selected declarations through stage 3 so ClangIR lowers
+the prototype, including any address-taken uses. Private visibility and
+an empty body do not prove a declaration is unused. The
+[symbol-use fixture](../test/Conversion/CIRToOpenSHMEM/c-host.mlir)
+combines direct calls with an indirect use, an alias, a local definition
+and a vendor call. Recognition must not erase or retarget any of them.
 
 At stage 4 look up the symbol in the module before inserting anything.
-The current [helper](../lib/Conversion/OpenSHMEMToLLVM/OpenSHMEMConversionUtils.cpp)
-reuses an LLVM function by name without checking its type. Require a
-compatible external declaration, including linkage, calling convention,
+The [host lowering](../lib/Conversion/OpenSHMEMToLLVM/OpenSHMEMToLLVM.cpp)
+checks existing symbols before using the generic declaration helper.
+Require a compatible external declaration, including linkage, calling convention,
 parameter and return attributes, or diagnose the conflict. Reject a
 non-function or unexpected definition. If absent, create one declaration
 from the validated ABI and reuse it across functions. Never rename around
 a collision. Preserve call-site ABI attributes or reject unsupported ones
-at stage 2.
+at stage 2. The runtime **callee** must use the C calling convention.
+The enclosing host **caller** may use another convention such as `fastcc`;
+device functions and device target triples are not supported.
 
 ## Representation
 
 **Existing constraints.** [Setup ODS](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMSetup.td)
-allows `AnyType` for `my_pe` and `n_pes`. The [CIR rewriter](../cir/lib/Rewriters/RewriteSetup.cpp)
-copies the call result type, so [stage 3](../examples/3.hello_shmem.partial-llvm.mlir)
-still shows signed CIR results bridged to `i32`. [Stage 4](../lib/Conversion/OpenSHMEMToLLVM/SetupOpsToLLVM.cpp)
-emits `i32` calls. The table below proposes `i32` **at stage 2** for
-these queries, bridging back to existing CIR users without narrowing
-the ODS constraint for other producers.
+allows `AnyType` for `my_pe` and `n_pes`. The historical
+[stage 3 snapshot](../examples/3.hello_shmem.partial-llvm.mlir) shows
+signed CIR results bridged to `i32`. The current rewriter emits `i32`
+**at stage 2** for these queries, bridging back to existing CIR users.
+Stage 4 accepts `i32` and the legacy `!cir.int<s, 32>` representation.
+It rejects other result types even if the query has no users. Otherwise
+replacing an unused result with an `i32` call could hide an invalid type.
 
-[Barrier recognition](../cir/lib/Rewriters/RewriteSync.cpp)
-and [lowering](../lib/Conversion/OpenSHMEMToLLVM/SyncOpsToLLVM.cpp) already
-agree on `shmem_barrier_all`. The data operations need more than new names:
+`shmem_barrier_all` follows the same checked host path as setup and
+queries. The data operations need more than new names:
 
 - [RMA rewriting](../cir/lib/Rewriters/RewriteRMA.cpp) casts both pointers
   to symmetric dynamic `i8` memrefs. [RMA ODS](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMRMAOps.td)
@@ -126,9 +132,9 @@ agree on `shmem_barrier_all`. The data operations need more than new names:
   [Collective lowering](../lib/Conversion/OpenSHMEMToLLVM/CollectiveOpsToLLVM.cpp)
   calls `shmem_max_reduce`, not either typed symbol.
 
-**Proposed host operations.** Add `c_put`, `c_get` and `c_max_reduce` in
+**Host operations.** `c_put`, `c_get` and `c_max_reduce` are defined in
 the RMA and collective ODS files included by [OpenSHMEMOps.td](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMOps.td).
-Use LLVM pointer operands and a required, verified string `kind`, following
+They use LLVM pointer operands and a required, verified string `kind`, following
 the [dialect precedent](../include/mlir/Dialect/OpenSHMEM/IR/ShmemgOps.td)
 without depending on GPU operations. Leave existing memref syntax and
 lowering unchanged. All operations below have the `openshmem.` prefix.
@@ -172,6 +178,12 @@ Exact typed symbols, SSA uses, ordering and legacy compatibility are not.
 Use the target triple, data layout and declarations emitted with the
 selected `shmem.h`. Confirm them against ordinary Clang LLVM IR for the
 same translation unit. Reject an ambiguous or unsupported ABI.
+The [ABI verifier](../lib/Dialect/OpenSHMEM/IR/CABI.cpp) supports
+little-endian GNU/Linux x86, x86-64 and AArch64 profiles with matching
+pointer size, alignment and index width, and four-byte `int` alignment.
+Queries check any explicit target even without a typed transfer or reduction.
+The paired runs exercise x86-64 with a pointer team and 64-bit `size_t`,
+not every accepted ABI.
 
 - **P:** Check both pointees against `kind` before erasing types. Accept
   a writable destination and read-only source contract; check qualifiers
@@ -180,6 +192,10 @@ same translation unit. Reject an ambiguous or unsupported ABI.
   descriptor, erase an address space or infer symmetry from a pointer.
   The caller supplies a symmetric remote operand and symmetric reduction
   buffers; ordinary local RMA buffers need not be symmetric.
+  ClangIR 21 does not encode non-default pointer address spaces in its
+  pointer type. Do not use this path for address-space-qualified C inputs
+  or rely on recognition to recover qualifiers or ABI attributes the
+  frontend did not emit. Nonzero LLVM address spaces are rejected.
 - **N:** Preserve the unsigned `size_t` element count as signless `i32`
   or `i64` of the same width, not bytes or an assumed `index`. Keep the
   C conversions preceding the call. No extra scaling, extension or
@@ -198,15 +214,16 @@ same translation unit. Reject an ambiguous or unsupported ABI.
 At stage 2 materialize one-to-one `builtin.unrealized_conversion_cast`
 bridges from CIR operands to the types above and from results back to CIR
 users. Permit only pairs whose CIR lowering gives exactly the same LLVM
-type. Stage 3 must lower producers and consumers without rewriting the
+type. Stage 3 lowers producers and consumers without rewriting the
 OpenSHMEM operations. Stage 4 uses converted operands and selects symbols
-by operation and `kind`, never by width. Reconcile identity or inverse
-bridges at stage 5; any remaining cast fails acceptance. The
+by operation and `kind`, never by width. Stage 3 reconciles the CIR
+bridges; stage 5 still reconciles casts introduced by LLVM lowering.
+Any remaining cast fails acceptance. The historical
 [hello snapshot](../examples/4.hello_shmem.llvm-with-casts.mlir) illustrates
 inverse casts, not proof that pointer or team conversion works.
 
 Use ODS for operand and result constraints and [custom verifiers](../lib/Dialect/OpenSHMEM/IR/OpenSHMEMOps.cpp)
-for allowed kinds and target consistency. Propose a module dictionary
+for allowed kinds and target consistency. Stage 2 creates a module dictionary
 `openshmem.c_abi` with `size_t_bits` and, for reductions, `team_type`
 (the lowered MLIR type). Populate it from validated declarations before
 building typed ops; reject missing or conflicting fields. Verify
@@ -216,8 +233,8 @@ dialect and LLVM lowering.
 
 ### Stage 3 feasibility check
 
-Before implementing the full table, try one registered `c_max_reduce`
-with a minimal rewrite and lowering. Emit real CIR for a C helper that
+The [IR-only probe](../test/Conversion/CIRToOpenSHMEM/offset.c) isolates
+one registered `c_max_reduce`. Emit real CIR for the C helper that
 passes `out + 1` and `in + 1` to `shmem_uint_max_reduce` with a dynamic
 count and returns the status. Use the selected header's world team.
 Check the following round-trip on the pinned toolchain:
@@ -235,11 +252,30 @@ metadata must survive, and the same offsets, team, count and status
 must reach their uses. After stages 4-5 require the exact typed call,
 its result feeding the return, and no remaining bridges or CIR types.
 
-Reconciliation can cancel identity or inverse casts. It cannot build
-a descriptor, change address spaces, resize integers or repair lost
-SSA uses. If the check fails, defer the split. Try explicit conversion
-patterns for the mixed operands and results in the driver and repeat
-the check. If that requires a Clang fork, revisit [recognition](#pipeline).
+**ClangIR 21.1.8.** Direct lowering alone rejects `cir.scope` and marks
+preexisting builtin casts illegal. The [driver pipeline](../cir/lib/Passes.cpp)
+uses ClangIR's alloca hoisting and CFG flattening first, then temporarily
+represents the one-to-one casts as registered `openshmem.cir_bridge` ops.
+Direct lowering converts the surrounding CIR and materializes inverse casts.
+Its return pattern has no type converter, so a directly returned query or
+status uses the existing `i32` on the input side of the bridge in an
+`llvm.return` at the original location.
+
+The pipeline restores builtin casts and reconciles them before stage 3
+is printed. Unsupported or unresolved conversions fail. Reconciliation
+can cancel identity or inverse casts. It cannot build a descriptor, change
+address spaces, resize integers or repair lost SSA uses. If a future
+toolchain requires a Clang fork, revisit [recognition](#pipeline) rather
+than bypassing the mixed-IR check.
+
+The legacy `shmem_malloc` and `shmem_free` rewrites produce `index` and
+memref casts that stage 3 cannot lower. This includes a typed put into a
+`shmem_malloc` buffer. The two-PE fixtures use static symmetric storage.
+
+The probe checks the same team, pointer computations, dynamic count and
+status at stage 3 and after LLVM translation. `opt -passes=mem2reg` on a
+copy of the LLVM IR exposes the two one-element `i32` offsets and the
+original count at the call without changing the executable pipeline.
 
 ## Control flow
 
@@ -249,8 +285,8 @@ block order, branch conditions, loop iterations and ordering against
 loads, stores, other calls and synchronization. Do not insert completion
 operations or move communication across a barrier.
 
-**CIR input.** Remove both the setup rewriter's wrapping pattern and the
-module pass's post-conversion wrapper. Both give `openshmem.region` the
+**CIR input.** The old setup rewriter's wrapping pattern and the module
+pass's post-conversion wrapper both gave `openshmem.region` the
 init location and `openshmem.yield` the finalize location. Region lowering
 discards the yield and uses the region location for both calls.
 
@@ -260,13 +296,13 @@ code. Preserve each location through stage 3 and use it on the corresponding
 stage 4 `llvm.call`. Do not move intervening operations, pair endpoints
 across blocks or duplicate them on exits. This preserves SSA uses after
 finalize. The [hello snapshot](../examples/2.hello_shmem.openshmem.mlir)
-shows the old wrapper, not the proposed stage 2 output.
+shows the old wrapper, not the current stage 2 output.
 
 **Handwritten MLIR.** Keep `openshmem.region` and its implicit endpoints.
-Clarify the [ODS description](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMSetup.td)
-to allow standalone ops. Keep the [dialect round-trip](../test/Dialect/openshmemops.mlir)
-expectation, but split the [lowering fixture](../test/Conversion/OpenSHMEMToLLVM/setup-lower.mlir)
-into standalone endpoints and a region without explicit endpoints. Check
+The [ODS description](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMSetup.td)
+also permits standalone ops. The [dialect round-trip](../test/Dialect/openshmemops.mlir)
+preserves both forms. The [lowering fixture](../test/Conversion/OpenSHMEMToLLVM/setup-lower.mlir)
+checks standalone endpoints and a region without explicit endpoints:
 one init/finalize pair per case and no region after lowering.
 
 ## Examples
@@ -322,14 +358,67 @@ Record project and toolchain commits, configure commands, tool paths and
 versions, target layout, header and runtime versions, wrapper expansion,
 input hashes, pass arguments and launcher settings. Save each numbered
 artifact, diagnostics and exit status in a fresh output directory.
-For example, with a configured incubator build:
+For example, with complete LLVM 21.1.8 packages installed at the paths
+below, run from the project root. The CIR prefix needs generated and
+source CIR headers, `MLIRCIRTransforms` and direct lowering, plus
+`clang -fclangir`, `llc`, `mlir-opt`, `mlir-translate`, `opt` and
+`FileCheck` in `bin`. Use a separate prefix without CIR for `plain`.
 
 ```sh
-./scripts/test_conversion.sh --toolchain incubator
-./scripts/test_end_to_end.sh --toolchain incubator --test HelloWorld
+set -eo pipefail
+for config in cir plain; do
+  prefix=/opt/llvm-21-$config
+  cmake -S . -B build/$config -DCMAKE_PREFIX_PATH="$prefix" \
+    -DCMAKE_C_COMPILER="$prefix/bin/clang" \
+    -DCMAKE_CXX_COMPILER="$prefix/bin/clang++" -DCMAKE_BUILD_TYPE=Release
+  cmake --build build/$config --target shmem-mlir-opt
+  driver=build/$config/bin/shmem-mlir-opt
+  "$driver" --help > "build/$config/help"
+  grep -E '^[[:blank:]]+--convert-openshmem-to-llvm[[:blank:]]' "build/$config/help"
+  for pass in convert-cir-to-openshmem cir-to-llvm; do
+    if [[ $config == cir ]]; then
+      grep -E "^[[:blank:]]+--$pass[[:blank:]]" "build/$config/help"
+    else
+      if grep -E "^[[:blank:]]+--$pass[[:blank:]]" "build/$config/help"; then exit 1; fi
+      if "$driver" "--$pass" </dev/null 2>build/plain/error; then exit 1; fi
+      grep -F "Unknown command line argument '--$pass'" build/plain/error
+    fi
+  done
+  BUILD_DIR="$PWD/build/$config" ./scripts/test_conversion.sh --toolchain upstream
+  lower=test/Conversion/OpenSHMEMToLLVM
+  dialect=test/Dialect/openshmemops.mlir
+  "$driver" "$dialect" | "$driver" | "$prefix/bin/FileCheck" "$dialect"
+  "$driver" "$lower/collectives-lower.mlir" --convert-openshmem-to-llvm |
+    "$prefix/bin/FileCheck" "$lower/collectives-lower.mlir"
+  "$driver" "$lower/rma-symbols.mlir" --convert-openshmem-to-llvm --verify-diagnostics |
+    "$prefix/bin/FileCheck" "$lower/rma-symbols.mlir"
+  "$driver" test/Dialect/c-host-invalid.mlir --split-input-file --verify-diagnostics -o /dev/null
+  "$driver" "$lower/c-host.mlir" --convert-openshmem-to-llvm |
+    "$prefix/bin/mlir-opt" --reconcile-unrealized-casts |
+    "$prefix/bin/mlir-translate" --mlir-to-llvmir |
+    "$prefix/bin/FileCheck" "$lower/c-host.mlir" --implicit-check-not='call {{.*}}@shmem_'
+  "$driver" "$lower/c-host-targets.mlir" --split-input-file --convert-openshmem-to-llvm |
+    "$prefix/bin/FileCheck" "$lower/c-host-targets.mlir" --implicit-check-not=openshmem. \
+      --implicit-check-not=unrealized_conversion_cast --implicit-check-not='llvm.call @shmem_'
+  setup=$lower/setup-lower.mlir
+  "$driver" "$setup" --convert-openshmem-to-llvm |
+    "$prefix/bin/FileCheck" "$setup" --implicit-check-not=openshmem.region \
+      --implicit-check-not='llvm.call @shmem_'
+done
+./scripts/test_cir_host.sh build/cir /opt/llvm-21-cir /opt/sos build/host
 ```
 
-Use explicit C paths for the proposed ping-pong and max fixtures.
+The last command requires a **new** output directory and two local CPU PEs.
+[test_cir_host.sh](../scripts/test_cir_host.sh) pins the project driver,
+checks its flags and passes explicit C paths to the end-to-end script.
+It runs the offset probe with `--ir-only`, checks the integer-team and
+legacy query IR from stages 2 and 3, then builds HelloWorld, PingPong and
+MaxReduce. Each case has a subdirectory with numbered artifacts and a deliberate bypass
+diagnostic. `opt -passes=verify` checks translated LLVM IR. `native.abi`
+and `converted.abi` compare runtime declarations and ordered call signatures,
+ignoring SSA names, operand values and `noundef`; the SSA and runtime
+checks below cover the values separately.
+
 [test_conversion.sh](../scripts/test_conversion.sh) checks exit status,
 uses `--split-input-file --verify-diagnostics` for `*-invalid.mlir` and
 can skip CIR. It does not run FileCheck. The existing [RMA fixture](../test/Conversion/CIRToOpenSHMEM/rma-cir-convert.mlir)
@@ -338,18 +427,19 @@ uses `func.call`. Neither demonstrates typed CIR recognition.
 
 ### Acceptance matrix
 
-Add FileCheck assertions on saved outputs with separate stage prefixes,
+Run FileCheck on saved outputs with separate stage prefixes,
 function labels and captured SSA operands. Check exact call counts within
 each function, not declaration matches. Fail on a missing artifact,
 unexpected skip, failed producer or failed check.
 
-For example, in the hello output directory with the proposed checks in
-`hello.check`, the first command must succeed and the second must fail
+For example, from the project root with the CIR tools on `PATH`, the
+first FileCheck command must succeed and the second must fail
 because the original CIR lacks the required OpenSHMEM ops:
 
 ```sh
-FileCheck hello.check --check-prefix=REWRITE < 2.hello_shmem.openshmem.mlir
-FileCheck hello.check --check-prefix=REWRITE < 1.hello_shmem.mlir
+checks=test/EndToEnd/HelloWorld/hello.check
+FileCheck "$checks" --check-prefixes=REWRITE,LOC < build/host/HelloWorld/2.hello_shmem.openshmem.mlir
+FileCheck "$checks" --check-prefixes=REWRITE,LOC < build/host/HelloWorld/1.hello_shmem.mlir
 ```
 
 | Input or control | Required observation |
@@ -361,15 +451,27 @@ FileCheck hello.check --check-prefix=REWRITE < 1.hello_shmem.mlir
 | Wrong prototype or address space, missing kind, incompatible existing symbol | Require diagnostics at recognition, op verification and LLVM lowering respectively; no fallback or duplicate declaration. |
 | Dynamic count, 64-bit count above `UINT32_MAX`, integer and pointer teams | IR-only: preserve widths and SSA values through stage 3 and calls at stage 4. Reject unsupported profiles. Never execute an oversized transfer. |
 | Query result used after finalize, conditional RMA, multiple blocks | Verify SSA dominance, conditional execution, call order and status uses without moving endpoints. |
+| Unused query results | Reject `i64` and `!llvm.ptr` for both queries in either build. With CIR, lower the legacy signed `!cir.int<s, 32>` results and check their stores after reconciliation. |
 | Final translation | Stage 3 retains kinds; stage 4 has exact typed calls and no OpenSHMEM ops. Stage 5 has no CIR operations, CIR types or unrealized casts. Translate and verify LLVM IR; compare declarations and calls against ordinary Clang. |
 | Legacy MLIR | Preserve [sized RMA symbols](../test/Conversion/OpenSHMEMToLLVM/rma-symbols.mlir) and existing setup and collective lowering in both builds. |
 
 ### Two-PE comparisons
 
-The end-to-end script can stop at LLVM IR and does not launch the binary.
+The end-to-end script alone can stop at LLVM IR and does not launch the
+binary. The host script invokes [test_two_pe.sh](../scripts/test_two_pe.sh)
+for each executable. To repeat just one comparison:
+
+```sh
+./scripts/test_two_pe.sh --sos-dir /opt/sos --clang /opt/llvm-21-cir/bin/clang \
+  PingPong build/host/PingPong/9.ping_pong
+```
+
+The runner verifies that the supplied executable exists and that
+`oshcc -show` selects the requested compiler before starting a reference.
+It checks output, not the build provenance of a separately supplied binary.
 Compile each identical source normally with `oshcc` and through stages
 1-9 using the same underlying Clang, target, headers, flags where applicable
-and runtime. Run each executable separately with `timeout 60s oshrun -n 2`
+and runtime. Run each executable separately with `timeout -k 5s 60s oshrun -n 2`
 followed by its path, under a launcher that cleans up both PEs on timeout.
 Require successful launcher and PE exits and complete per-PE records.
 Compare by PE and case, not print order, against both the reference and
@@ -378,8 +480,8 @@ these independent expectations:
 | Program | Expected on two PEs |
 | --- | --- |
 | [Hello](../test/EndToEnd/HelloWorld/hello_shmem.c) | Exactly one greeting each from PE 0 and PE 1, both reporting size 2. |
-| Typed RMA | Extend the [one-way example](../test/EndToEnd/RMA/shmem_put.c) as below. PE 1 observes 42; PE 0 gets 43. Initialize buffers to distinct sentinels. |
-| World-team max | Both PEs reduce one element in the same order using separate symmetric buffers. PE 0 supplies `-1`, then `UINT_MAX`; PE 1 supplies `1` twice. Both report signed `1`, unsigned `UINT_MAX` and both statuses zero. |
+| [Typed RMA](../test/EndToEnd/PingPong/ping_pong.c) | Extends the [one-way example](../test/EndToEnd/RMA/shmem_put.c) as below. PE 1 observes 42; PE 0 gets 43. Initialize buffers to distinct sentinels. |
+| [World-team max](../test/EndToEnd/MaxReduce/max_reduce.c) | Both PEs reduce one element in the same order using separate symmetric buffers. PE 0 supplies `-1`, then `UINT_MAX`; PE 1 supplies `1` twice. Both report signed `1`, unsigned `UINT_MAX` and both statuses zero. |
 
 ```text
 PE 0                                      PE 1
@@ -401,6 +503,10 @@ return. Record failures without skipping later collective calls. A timeout,
 missing PE, or unavailable runtime is not a successful comparison.
 
 ## Implementation
+
+Use these steps when extending the supported signatures or changing the
+ClangIR revision. They separate recognition evidence from executable
+behavior: a working program alone does not prove that stage 2 ran.
 
 1. **Establish inputs.** Capture ordinary Clang and CIR output for the
    same headers. Confirm exact exported symbols, team ABI and control flow.

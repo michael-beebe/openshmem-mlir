@@ -17,6 +17,7 @@
 #include <memory>
 
 namespace mlir {
+class OpPassManager;
 namespace openshmem {
 namespace cir {
 
@@ -27,6 +28,7 @@ namespace cir {
 std::unique_ptr<Pass> createConvertCIRToOpenSHMEMPass();
 std::unique_ptr<Pass> createOpenSHMEMRecognitionPass();
 std::unique_ptr<Pass> createOpenSHMEMCIROptimizationPass();
+void populateCIRToLLVMPipeline(OpPassManager &pm);
 
 #define GEN_PASS_REGISTRATION
 #include "OpenSHMEMCIR/Passes.h.inc"

@@ -1,0 +1,34 @@
+CIR-LABEL: cir.func {{.*}}@main(
+CIR: cir.call @shmem_init()
+CIR: cir.call @shmem_my_pe()
+CIR: cir.call @shmem_n_pes()
+CIR: cir.call @shmem_int_max_reduce(
+CIR: cir.call @shmem_uint_max_reduce(
+CIR: cir.call @printf(
+CIR: cir.call @shmem_finalize()
+
+REWRITE: openshmem.c_abi = {size_t_bits = 64 : i32, team_type = !llvm.ptr}
+REWRITE-LABEL: @main(
+REWRITE: openshmem.init
+REWRITE: openshmem.my_pe : i32
+REWRITE: openshmem.n_pes : i32
+REWRITE: openshmem.c_max_reduce({{.*}}) {kind = "int"}
+REWRITE: openshmem.c_max_reduce({{.*}}) {kind = "uint"}
+REWRITE: call @printf(
+REWRITE: openshmem.finalize
+
+LLVM-LABEL: llvm.func @main(
+LLVM: llvm.call @shmem_init()
+LLVM: llvm.call @shmem_my_pe()
+LLVM: llvm.call @shmem_n_pes()
+LLVM: %[[S:[0-9]+]] = llvm.call @shmem_int_max_reduce(
+LLVM: llvm.store %[[S]],
+LLVM: %[[U:[0-9]+]] = llvm.call @shmem_uint_max_reduce(
+LLVM: llvm.store %[[U]],
+LLVM: llvm.call @printf(
+LLVM: llvm.call @shmem_finalize()
+
+IR-LABEL: @main(
+IR: %[[SIGNED:[0-9]+]] = call i32 @shmem_int_max_reduce(ptr %{{[0-9]+}}, ptr @signed_out, ptr @signed_in, i64 1)
+IR: %[[UNSIGNED:[0-9]+]] = call i32 @shmem_uint_max_reduce(ptr %{{[0-9]+}}, ptr @unsigned_out, ptr @unsigned_in, i64 1)
+IR: @printf(ptr {{[^,]+}}, i32 %{{[0-9]+}}, i32 %{{[0-9]+}}, i32 %[[SIGNED]], i32 %{{[0-9]+}}, i32 %[[UNSIGNED]])

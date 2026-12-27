@@ -55,6 +55,7 @@ if (HAVE_CLANGIR)
       MLIROpenSHMEMCIRRewriters
       MLIRCIR
       clangCIRLoweringDirectToLLVM
+      MLIRCIRTransforms
   )
 endif()
 

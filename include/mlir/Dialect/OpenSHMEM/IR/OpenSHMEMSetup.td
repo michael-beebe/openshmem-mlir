@@ -62,7 +62,8 @@ def OpenSHMEM_Region : OpenSHMEM_Op<"region", [
   let description = [{
     Defines a region containing OpenSHMEM operations. This operation implicitly
     handles initialization at the beginning and finalization at the end of the
-    region. All OpenSHMEM operations must be contained within this region.
+    region. Alternatively, standalone operations may use explicit
+    openshmem.init and openshmem.finalize at the original call sites.
 
     The region ensures that:
     - OpenSHMEM runtime is properly initialized before any operations

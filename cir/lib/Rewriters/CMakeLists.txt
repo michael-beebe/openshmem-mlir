@@ -1,6 +1,6 @@
 add_mlir_library(MLIROpenSHMEMCIRRewriters
   RewriteOpenSHMEMCalls.cpp
-  RewriteSetup.cpp
+  RewriteHostCalls.cpp
   RewriteMemory.cpp
   RewriteSync.cpp
   RewriteTeams.cpp

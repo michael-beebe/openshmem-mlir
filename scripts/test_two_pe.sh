@@ -38,6 +38,14 @@ case "$1" in
   *) usage ;;
 esac
 
+if [[ $# == 2 ]]; then
+  executable=$(realpath -e -- "$2")
+  [[ -f $executable && -x $executable ]] || {
+    echo "Not an executable file: $executable" >&2
+    exit 1
+  }
+fi
+
 if [[ -n $sos_dir || -n $clang || $# == 2 ]]; then
   [[ -n $sos_dir && -n $clang ]] || usage
   oshcc="$sos_dir/bin/oshcc"
@@ -81,7 +89,6 @@ run() {
 printf '%s\n' "${expected[@]}" > "$work/expected"
 run "$work/reference"
 if [[ $# == 2 ]]; then
-  executable=$(realpath -e -- "$2")
   echo "Checking supplied executable output only; build provenance not verified." >&2
   run "$executable"
 fi

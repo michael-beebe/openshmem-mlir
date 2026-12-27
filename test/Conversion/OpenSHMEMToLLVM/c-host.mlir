@@ -26,8 +26,8 @@ module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout 
   // CHECK-LABEL: define i32 @probe(
   // CHECK-SAME: ptr %[[OUT:[^,]+]], ptr %[[IN:[^,]+]], i64 %[[N:[^)]+]])
   // CHECK: %[[T:.*]] = load ptr, ptr @SHMEM_TEAM_WORLD
-  // CHECK: %[[D:.*]] = getelementptr i32, ptr %[[OUT]], i64 1
-  // CHECK: %[[S:.*]] = getelementptr i32, ptr %[[IN]], i64 1
+  // CHECK: %[[D:.*]] = getelementptr i32, ptr %[[OUT]], i64 1{{$}}
+  // CHECK: %[[S:.*]] = getelementptr i32, ptr %[[IN]], i64 1{{$}}
   // CHECK: %[[RC:.*]] = call i32 @shmem_uint_max_reduce(ptr %[[T]], ptr %[[D]], ptr %[[S]], i64 %[[N]])
   // CHECK-NEXT: ret i32 %[[RC]]
   llvm.func @probe(%out: !llvm.ptr, %in: !llvm.ptr, %n: i64) -> i32 {
