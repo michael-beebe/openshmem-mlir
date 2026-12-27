@@ -325,15 +325,6 @@ struct ConvertCIRToOpenSHMEMPass
     ModuleOp module = getOperation();
     MLIRContext *context = &getContext();
 
-    // Set up conversion target - we want to convert cir.call ops to openshmem
-    // ops
-    ConversionTarget target(*context);
-    target.addLegalDialect<openshmem::OpenSHMEMDialect>();
-    target.addLegalDialect<func::FuncDialect>();
-    target.addLegalDialect<arith::ArithDialect>();
-    target.addLegalDialect<BuiltinDialect>();
-    target.addLegalDialect<::cir::CIRDialect>();
-
     auto checked = module.walk([](ModuleOp scope) {
       return failed(checkHostCalls(scope)) ? WalkResult::interrupt()
                                            : WalkResult::advance();
@@ -341,30 +332,29 @@ struct ConvertCIRToOpenSHMEMPass
     if (checked.wasInterrupted())
       return signalPassFailure();
 
-    auto selected = [](::cir::CallOp call) {
+    // Module-rooted dialect conversion skips unreachable blocks. Use the
+    // selected calls themselves as roots so preflight and rewriting agree.
+    SmallVector<Operation *> calls;
+    module.walk([&](::cir::CallOp call) {
       if (!call.getCallee() ||
           classifyCIRRewrite(*call.getCallee()) == OpenSHMEMAPICategory::Unknown)
-        return false;
+        return;
       auto func = SymbolTable::lookupNearestSymbolFrom<::cir::FuncOp>(
           call, call.getCalleeAttr());
-      return func && func.isDeclaration();
-    };
-    target.addDynamicallyLegalOp<::cir::CallOp>(
-        [&](::cir::CallOp call) { return !selected(call); });
+      if (func && func.isDeclaration())
+        calls.push_back(call);
+    });
+    if (calls.empty())
+      return;
 
-    // Set up rewrite patterns
+    ConversionTarget target(*context);
+    target.addLegalDialect<openshmem::OpenSHMEMDialect, func::FuncDialect,
+                           arith::ArithDialect, BuiltinDialect, ::cir::CIRDialect>();
+    target.addIllegalOp<::cir::CallOp>();
     RewritePatternSet patterns(context);
     populateCIRToOpenSHMEMConversionPatterns(patterns);
-
-    // Apply the conversion
-    if (failed(applyPartialConversion(module, target, std::move(patterns))))
+    if (failed(applyPartialConversion(calls, target, std::move(patterns))))
       return signalPassFailure();
-    module.walk([&](::cir::CallOp call) {
-      if (selected(call)) {
-        call.emitOpError() << "unconverted call to @" << *call.getCallee();
-        signalPassFailure();
-      }
-    });
   }
 };
 

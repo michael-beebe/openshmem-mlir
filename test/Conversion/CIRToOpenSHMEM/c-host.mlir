@@ -1,5 +1,7 @@
-// RUN: shmem-mlir-opt %s --convert-cir-to-openshmem | FileCheck %s --implicit-check-not=openshmem.region
-// RUN: shmem-mlir-opt %s --convert-cir-to-openshmem --cir-to-llvm --convert-openshmem-to-llvm | FileCheck %s --check-prefix=LLVM
+// RUN: shmem-mlir-opt %s --convert-cir-to-openshmem | FileCheck %s --implicit-check-not=openshmem.region \
+// RUN:   --implicit-check-not='cir.call @shmem_int_' --implicit-check-not='openshmem.c_{{(put|get|max_reduce)}}'
+// RUN: shmem-mlir-opt %s --convert-cir-to-openshmem --cir-to-llvm --convert-openshmem-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=LLVM --implicit-check-not='llvm.call @shmem_'
 
 !s = !cir.int<s, 32>
 !n = !cir.int<u, 64>
@@ -67,9 +69,14 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
   }
   cir.func private @shmem_int_put(!p, !p, !n, !s)
   cir.func private @shmem_int_get(!p, !p, !n, !s)
+  // CHECK-LABEL: cir.func @exchange(
+  // CHECK: openshmem.c_put(
+  // CHECK: openshmem.c_get(
+  // CHECK-NEXT: cir.return
   // LLVM-LABEL: llvm.func @exchange(
   // LLVM: llvm.call @shmem_int_put(%arg0, %arg1, %arg2, %arg3)
   // LLVM-NEXT: llvm.call @shmem_int_get(%arg1, %arg0, %arg2, %arg3)
+  // LLVM-NEXT: llvm.return
   cir.func @exchange(%dst: !p, %src: !p, %n: !n, %pe: !s) {
     cir.call @shmem_int_put(%dst, %src, %n, %pe) : (!p, !p, !n, !s) -> ()
     cir.call @shmem_int_get(%src, %dst, %n, %pe) : (!p, !p, !n, !s) -> ()

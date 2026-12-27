@@ -60,7 +60,7 @@ maps each exact external symbol to an operation, element kind, ordered
 argument roles and result. Lowering reuses the key as the runtime name.
 A compile-time check requires a unique reverse mapping from operation and
 kind. The [CIR rewriter](../cir/lib/Rewriters/RewriteHostCalls.cpp) and the
-module pass use `lookupCSignature` for preflight, dynamic legality and
+module pass use `lookupCSignature` for preflight, call selection and
 pattern dispatch:
 
 1. Resolve the direct callee in its symbol table. Match the emitted name,
@@ -77,9 +77,9 @@ pattern dispatch:
    unsupported calling conventions and mismatched types before indexing
    operands. Report the call location, symbol, expected and actual types
    and a note at the declaration when available.
-3. Make validated calls illegal until replaced in place. Leave other CIR
-   operations legal. Run partial conversion; on failure signal pass failure
-   **and return** before cleanup. Check no selected calls remain.
+3. Run partial conversion on the selected calls, including those in
+   unreachable blocks. Each must be replaced in place or the pass fails.
+   Other calls are not conversion roots.
    A fixture expecting a typed call must also prove it
    existed at stage 1; an unrecognized header alias is not a successful test.
 

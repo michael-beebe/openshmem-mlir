@@ -92,10 +92,13 @@ mixed=test/Conversion/CIRToOpenSHMEM/mixed.mlir
 "$check" "$mixed" < "$out/mixed.mlir"
 fixture=test/Conversion/CIRToOpenSHMEM/c-host.mlir
 "$driver" "$fixture" --convert-cir-to-openshmem -o "$out/uses.mlir"
-"$check" "$fixture" --implicit-check-not=openshmem.region < "$out/uses.mlir"
+"$check" "$fixture" --implicit-check-not=openshmem.region \
+  --implicit-check-not='cir.call @shmem_int_' \
+  --implicit-check-not='openshmem.c_{{(put|get|max_reduce)}}' < "$out/uses.mlir"
 "$driver" "$out/uses.mlir" --cir-to-llvm --convert-openshmem-to-llvm \
   -o "$out/uses.llvm.mlir"
-"$check" "$fixture" --check-prefix=LLVM < "$out/uses.llvm.mlir"
+"$check" "$fixture" --check-prefix=LLVM --implicit-check-not='llvm.call @shmem_' \
+  < "$out/uses.llvm.mlir"
 "$driver" "${fixture%.mlir}-invalid.mlir" --convert-cir-to-openshmem \
   --split-input-file --verify-diagnostics -o /dev/null
 "$driver" test/Conversion/CIRToLLVM/bridges-invalid.mlir --cir-to-llvm \
