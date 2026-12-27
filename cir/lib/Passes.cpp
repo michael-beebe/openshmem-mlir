@@ -250,11 +250,16 @@ static OpenSHMEMAPICategory classifyCIRRewrite(StringRef functionName) {
 OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
   using Category = OpenSHMEMAPICategory;
   // Recognition also annotates APIs without a CIR conversion pattern.
+  if (functionName == "shmem_info_get_name" ||
+      functionName == "shmem_info_get_version")
+    return Category::Setup;
+  if (functionName == "shmem_team_get_config")
+    return Category::Teams;
   if (functionName == "shmem_calloc" || functionName == "shmem_realloc" ||
       functionName == "shmem_align")
-    return OpenSHMEMAPICategory::Memory;
+    return Category::Memory;
   if (functionName == "shmem_barrier")
-    return OpenSHMEMAPICategory::Synchronization;
+    return Category::Synchronization;
   auto category = classifyCIRRewrite(functionName);
   if (category != Category::Unknown || !functionName.consume_front("shmem_"))
     return category;

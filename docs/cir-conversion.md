@@ -373,7 +373,17 @@ for config in cir plain; do
     -DCMAKE_CXX_COMPILER="$prefix/bin/clang++" -DCMAKE_BUILD_TYPE=Release
   cmake --build build/$config --target shmem-mlir-opt
   driver=build/$config/bin/shmem-mlir-opt
-  "$driver" --help | grep -E 'cir-to-|convert-openshmem-to-llvm'
+  "$driver" --help > "build/$config/help"
+  grep -E '^[[:blank:]]+--convert-openshmem-to-llvm[[:blank:]]' "build/$config/help"
+  for pass in convert-cir-to-openshmem cir-to-llvm; do
+    if [[ $config == cir ]]; then
+      grep -E "^[[:blank:]]+--$pass[[:blank:]]" "build/$config/help"
+    else
+      if grep -E "^[[:blank:]]+--$pass[[:blank:]]" "build/$config/help"; then exit 1; fi
+      if "$driver" "--$pass" </dev/null 2>build/plain/error; then exit 1; fi
+      grep -F "Unknown command line argument '--$pass'" build/plain/error
+    fi
+  done
   BUILD_DIR="$PWD/build/$config" ./scripts/test_conversion.sh --toolchain upstream
   lower=test/Conversion/OpenSHMEMToLLVM
   "$driver" test/Dialect/c-host-invalid.mlir --split-input-file --verify-diagnostics -o /dev/null

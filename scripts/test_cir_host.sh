@@ -23,14 +23,17 @@ done
 # Compare the C signatures and call order, not local SSA numbering or
 # Clang's noundef annotations. Retain ABI attributes such as signext.
 signatures() {
-  sed -En '/(declare |call ).*@shmem_/ {
+  local records
+  records=$(sed -En '/(declare |call ).*@shmem_/ {
     s/^.*call /call /
     s/ noundef//g
     s/ [@%][-_.a-zA-Z0-9]+([,)])/\1/g
     s/ -?[0-9]+([,)])/\1/g
     s/ #[0-9]+$//
     p
-  }' "$1" | sort -s -k1,1
+  }' "$1")
+  sed -n '/^call /p' <<< "$records"
+  sed -n '/^declare /p' <<< "$records" | sort
 }
 
 run() {

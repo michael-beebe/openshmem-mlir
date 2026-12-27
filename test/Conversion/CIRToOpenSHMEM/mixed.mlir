@@ -32,6 +32,9 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     }
   }
 
+  func.func private @shmem_info_get_name(!llvm.ptr)
+  func.func private @shmem_info_get_version(!llvm.ptr, !llvm.ptr)
+  func.func private @shmem_team_get_config(!llvm.ptr, i64, !llvm.ptr) -> i32
   func.func private @shmem_calloc()
   func.func private @shmem_realloc()
   func.func private @shmem_align()
@@ -47,6 +50,12 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
   func.func private @shmem_vendor_put()
   // CHECK-LABEL: func.func @annotations(
   func.func @annotations(%d: !llvm.ptr, %s: !llvm.ptr, %n: i64, %pe: i32) {
+    // CHECK: call @shmem_info_get_name({{.*}}) {openshmem.api_call = "shmem_info_get_name", openshmem.category = 0 : i32}
+    // CHECK: call @shmem_info_get_version({{.*}}) {openshmem.api_call = "shmem_info_get_version", openshmem.category = 0 : i32}
+    // CHECK: call @shmem_team_get_config({{.*}}) {openshmem.api_call = "shmem_team_get_config", openshmem.category = 6 : i32}
+    func.call @shmem_info_get_name(%d) : (!llvm.ptr) -> ()
+    func.call @shmem_info_get_version(%d, %s) : (!llvm.ptr, !llvm.ptr) -> ()
+    %rc = func.call @shmem_team_get_config(%s, %n, %d) : (!llvm.ptr, i64, !llvm.ptr) -> i32
     // CHECK: call @shmem_calloc() {openshmem.api_call = "shmem_calloc", openshmem.category = 1 : i32}
     // CHECK: call @shmem_realloc() {openshmem.api_call = "shmem_realloc", openshmem.category = 1 : i32}
     // CHECK: call @shmem_align() {openshmem.api_call = "shmem_align", openshmem.category = 1 : i32}
