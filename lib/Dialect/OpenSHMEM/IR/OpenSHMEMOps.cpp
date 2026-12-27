@@ -26,11 +26,25 @@ LogicalResult openshmem::verifyHostPlacement(Operation *op) {
       isDeviceFunction(func) || isa<gpu::GPUFuncOp>(func) ||
       func->hasAttr("openshmem.device"))
     return op->emitOpError("requires a host function");
-  // Other conventions (including SPIR) are not proof of a supported host
-  // caller, nor do they automatically qualify a function for shmemg.
-  if (auto caller = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation());
-      caller && caller.getCConv() != LLVM::CConv::C)
-    return op->emitOpError("requires a host function with C calling convention");
+  // The runtime callee must use C, but a host caller may use e.g. fastcc.
+  // Reject device conventions beyond those supported by shmemg.
+  if (auto caller = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation())) {
+    switch (caller.getCConv()) {
+    case LLVM::CConv::SPIR_FUNC:
+    case LLVM::CConv::SPIR_KERNEL:
+    case LLVM::CConv::Intel_OCL_BI:
+    case LLVM::CConv::AMDGPU_VS:
+    case LLVM::CConv::AMDGPU_GS:
+    case LLVM::CConv::AMDGPU_CS:
+    case LLVM::CConv::AMDGPU_HS:
+    case LLVM::CConv::AMDGPU_LS:
+    case LLVM::CConv::AMDGPU_ES:
+    case LLVM::CConv::AMDGPU_Gfx:
+      return op->emitOpError("requires a host function");
+    default:
+      break;
+    }
+  }
   // Device helpers can use the C convention without a kernel marker.
   if (auto module = op->getParentOfType<ModuleOp>()) {
     for (StringRef key : {"llvm.target_triple", "cir.triple"}) {

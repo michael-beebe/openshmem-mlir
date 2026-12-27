@@ -6,14 +6,15 @@ module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout 
   llvm.mlir.global external @SHMEM_TEAM_WORLD() : !llvm.ptr
   llvm.func @shmem_my_pe() -> i32 attributes {sym_visibility = "private"}
 
-  // CHECK-LABEL: define i32 @setup(
+  // CHECK: declare i32 @shmem_my_pe()
+  // CHECK-LABEL: define fastcc i32 @setup(
   // CHECK: call void @shmem_init()
   // CHECK-NEXT: %[[ME:.*]] = call i32 @shmem_my_pe()
   // CHECK-NEXT: call i32 @shmem_n_pes()
   // CHECK-NEXT: call void @shmem_barrier_all()
   // CHECK-NEXT: call void @shmem_finalize()
   // CHECK-NEXT: ret i32 %[[ME]]
-  llvm.func @setup() -> i32 {
+  llvm.func fastcc @setup() -> i32 {
     openshmem.init
     %me = openshmem.my_pe : i32
     %unused = openshmem.n_pes : i32

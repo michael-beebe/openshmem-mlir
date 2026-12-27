@@ -1,5 +1,19 @@
 // RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --split-input-file --verify-diagnostics
 
+llvm.func @unused_wide_pe() {
+  // expected-error@+2 {{expected i32 query result, got 'i64'}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+  %unused = openshmem.my_pe : i64
+  llvm.return
+}
+// -----
+llvm.func @unused_wide_size() {
+  // expected-error@+2 {{expected i32 query result, got 'i64'}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.n_pes'}}
+  %unused = openshmem.n_pes : i64
+  llvm.return
+}
+// -----
 module attributes {llvm.target_triple = "nvptx64-nvidia-cuda"} {
   llvm.func @helper() -> i32 {
     // expected-error@+2 {{requires a host target}}

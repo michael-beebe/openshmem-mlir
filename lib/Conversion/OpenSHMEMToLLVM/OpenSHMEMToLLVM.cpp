@@ -31,6 +31,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
+#include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
@@ -109,6 +110,12 @@ struct CHostLowering : ConvertOpToLLVMPattern<Op> {
     Type result = sig->result == CResult::Int
                       ? Type(rewriter.getI32Type())
                       : LLVM::LLVMVoidType::get(rewriter.getContext());
+    if (isa<MyPeOp, NPesOp>(op.getOperation())) {
+      // Legacy CIR producers still need a bridge from the C int result.
+      Type actual = op->getResult(0).getType();
+      if (isa<BuiltinDialect>(actual.getDialect()) && actual != result)
+        return op.emitOpError("expected i32 query result, got ") << actual;
+    }
     auto type = LLVM::LLVMFunctionType::get(
         result, llvm::to_vector(op->getOperandTypes()));
     Operation *symbol = module.lookupSymbol(sig->symbol);
