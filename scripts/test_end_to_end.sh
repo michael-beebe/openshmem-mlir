@@ -403,7 +403,12 @@ if [[ ${HAS_RUNTIME} -eq 1 ]]; then
   ls -lh "${OUTPUT_DIR}"/{1..9}.${BASENAME}.* "${OUTPUT_DIR}/9.${BASENAME}" 2>/dev/null || true
   echo ""
   echo "To run the program:"
-  echo "  oshrun -n 4 ${OUTPUT_DIR}/9.${BASENAME}"
+  npes=4
+  if [[ "${INPUT_C}" -ef "${ROOT_DIR}/test/EndToEnd/PingPong/ping_pong.c" ||
+        "${INPUT_C}" -ef "${ROOT_DIR}/test/EndToEnd/MaxReduce/max_reduce.c" ]]; then
+    npes=2
+  fi
+  echo "  oshrun -n ${npes} ${OUTPUT_DIR}/9.${BASENAME}"
   echo ""
 else
   echo "Step 7: LLVM IR → Assembly/Binary (SKIPPED - no runtime)"
