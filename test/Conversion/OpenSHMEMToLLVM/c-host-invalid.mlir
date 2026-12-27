@@ -1,5 +1,23 @@
 // RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --split-input-file --verify-diagnostics
 
+module attributes {llvm.target_triple = "nvptx64-nvidia-cuda"} {
+  llvm.func @helper() -> i32 {
+    // expected-error@+2 {{requires a host target}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+    %pe = openshmem.my_pe : i32
+    llvm.return %pe : i32
+  }
+}
+// -----
+module attributes {cir.triple = "spir64-unknown-unknown"} {
+  llvm.func @helper() {
+    // expected-error@+2 {{requires a host target}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.barrier_all'}}
+    openshmem.barrier_all
+    llvm.return
+  }
+}
+// -----
 llvm.func @device_query() attributes {openshmem.device} {
   // expected-error@+2 {{requires a host function}}
   // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}

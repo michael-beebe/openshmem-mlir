@@ -15,6 +15,7 @@
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/OperationSupport.h"
+#include "llvm/TargetParser/Triple.h"
 
 using namespace mlir;
 using namespace mlir::openshmem;
@@ -30,6 +31,17 @@ LogicalResult openshmem::verifyHostPlacement(Operation *op) {
   if (auto caller = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation());
       caller && caller.getCConv() != LLVM::CConv::C)
     return op->emitOpError("requires a host function with C calling convention");
+  // Device helpers can use the C convention without a kernel marker.
+  if (auto module = op->getParentOfType<ModuleOp>()) {
+    for (StringRef key : {"llvm.target_triple", "cir.triple"}) {
+      auto target = module->getAttrOfType<StringAttr>(key);
+      if (!target)
+        continue;
+      llvm::Triple triple(target.getValue());
+      if (triple.isGPU() || triple.isSPIR() || triple.isDXIL())
+        return op->emitOpError("requires a host target, got ") << target;
+    }
+  }
   return success();
 }
 
