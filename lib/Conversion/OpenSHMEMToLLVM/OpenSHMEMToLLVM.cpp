@@ -29,6 +29,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -48,6 +49,80 @@ namespace mlir {
 
 using namespace mlir;
 using namespace mlir::openshmem;
+
+namespace {
+bool hasOnlyNoUndef(ArrayAttr attrs) {
+  return !attrs || llvm::all_of(attrs, [](Attribute attr) {
+    auto dict = cast<DictionaryAttr>(attr);
+    return dict.empty() ||
+           (dict.size() == 1 &&
+            dict.getAs<UnitAttr>(LLVM::LLVMDialect::getNoUndefAttrName()));
+  });
+}
+
+bool isHostDeclaration(LLVM::LLVMFuncOp func, LLVM::LLVMFunctionType type) {
+  if (!func || !func.isExternal() || func.getFunctionType() != type ||
+      func.getLinkage() != LLVM::Linkage::External ||
+      func.getCConv() != LLVM::CConv::C || func->hasAttr("openshmem.device") ||
+      func->hasAttr("gpu.kernel") || func->hasAttr("nvvm.kernel") ||
+      func->hasAttr("rocdl.kernel") || func.getMemoryEffectsAttr() ||
+      func.getConvergentAttr() || func.getWillReturnAttr() ||
+      !hasOnlyNoUndef(func.getArgAttrsAttr()) ||
+      !hasOnlyNoUndef(func.getResAttrsAttr()))
+    return false;
+  for (NamedAttribute attr : func->getAttrs())
+    if (attr.getName().strref().starts_with("arm_"))
+      return false;
+  auto attrs = func.getPassthroughAttr();
+  return !attrs || llvm::all_of(attrs, [](Attribute attr) {
+    // Clang's target and code generation options survive LLVM import as pairs.
+    if (auto pair = dyn_cast<ArrayAttr>(attr)) {
+      if (pair.size() != 2 || !isa<StringAttr>(pair[1]))
+        return false;
+      auto key = dyn_cast<StringAttr>(pair[0]);
+      return key && (key == "target-cpu" || key == "no-trapping-math" ||
+                     key == "stack-protector-buffer-size");
+    }
+    auto name = dyn_cast<StringAttr>(attr);
+    return name && (name == "nounwind" || name == "noinline" ||
+                    name == "noduplicate" || name == "hot" || name == "cold");
+  });
+}
+
+template <typename Op>
+struct CHostLowering : ConvertOpToLLVMPattern<Op> {
+  using ConvertOpToLLVMPattern<Op>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto module = op->template getParentOfType<ModuleOp>();
+    const auto *sig = lookupCSignature(Op::getOperationName(), op.getKind());
+    if (!sig || !module || SymbolTable::getNearestSymbolTable(op) != module)
+      return op.emitOpError("expected a verified host call in module scope");
+
+    Type result = sig->result == CResult::Int
+                      ? Type(rewriter.getI32Type())
+                      : LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto type = LLVM::LLVMFunctionType::get(
+        result, llvm::to_vector(op->getOperandTypes()));
+    Operation *symbol = module.lookupSymbol(sig->symbol);
+    auto decl = dyn_cast_or_null<LLVM::LLVMFuncOp>(symbol);
+    if (symbol && !isHostDeclaration(decl, type))
+      return op.emitOpError("incompatible declaration for @")
+             << sig->symbol << "; expected external C ABI declaration " << type;
+    if (!decl)
+      decl = getOrDefineFunction(module, op.getLoc(), rewriter, sig->symbol, type);
+    auto call = rewriter.replaceOpWithNewOp<LLVM::CallOp>(
+        op, decl, adaptor.getOperands());
+    if (auto args = decl.getArgAttrsAttr())
+      call.setArgAttrsAttr(args);
+    if (auto results = decl.getResAttrsAttr())
+      call.setResAttrsAttr(results);
+    return success();
+  }
+};
+} // namespace
 
 //===----------------------------------------------------------------------===//
 // Pass and conversion setup
@@ -96,8 +171,11 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
     populateShmemgToLLVMConversionPatterns(patterns, &info);
 
     if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(patterns))))
+                                      std::move(patterns)))) {
       signalPassFailure();
+      return;
+    }
+    getOperation().walk([](ModuleOp module) { module->removeAttr(cABIAttrName); });
   }
 };
 
@@ -205,6 +283,8 @@ static void populateCommonPatterns(LLVMTypeConverter &converter,
   patterns.add<MemRefDeallocOpLowering>(converter);
 
   // Populate OpenSHMEM-specific patterns
+  patterns.add<CHostLowering<CPutOp>, CHostLowering<CGetOp>,
+               CHostLowering<CMaxReduceOp>>(converter);
   populateSetupOpsToLLVMConversionPatterns(converter, patterns);
   populateMemoryOpsToLLVMConversionPatterns(converter, patterns);
   populateRMAOpsToLLVMConversionPatterns(converter, patterns);

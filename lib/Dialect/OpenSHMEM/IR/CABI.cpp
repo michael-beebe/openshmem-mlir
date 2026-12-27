@@ -1,0 +1,114 @@
+//===- CABI.cpp - OpenSHMEM host C signatures -----------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/Support/Error.h"
+#include "llvm/TargetParser/Triple.h"
+#include <string_view>
+
+using namespace mlir;
+using namespace mlir::openshmem;
+
+namespace {
+using Arg = CArgument;
+constexpr Arg rma[] = {Arg::Destination, Arg::Source, Arg::Count, Arg::PE};
+constexpr Arg reduce[] = {Arg::Team, Arg::Destination, Arg::Source, Arg::Count};
+constexpr CSignature signatures[] = {
+    {"shmem_init", InitOp::getOperationName(), "", {}, CResult::Void},
+    {"shmem_my_pe", MyPeOp::getOperationName(), "", {}, CResult::Int},
+    {"shmem_n_pes", NPesOp::getOperationName(), "", {}, CResult::Int},
+    {"shmem_barrier_all", BarrierAllOp::getOperationName(), "", {},
+     CResult::Void},
+    {"shmem_finalize", FinalizeOp::getOperationName(), "", {}, CResult::Void},
+    {"shmem_int_put", CPutOp::getOperationName(), "int", rma, CResult::Void},
+    {"shmem_int_get", CGetOp::getOperationName(), "int", rma, CResult::Void},
+    {"shmem_int_max_reduce", CMaxReduceOp::getOperationName(), "int", reduce,
+     CResult::Int},
+    {"shmem_uint_max_reduce", CMaxReduceOp::getOperationName(), "uint", reduce,
+     CResult::Int},
+};
+
+static_assert([] {
+  for (const auto &a : signatures)
+    for (const auto &b : signatures)
+      if (&a != &b &&
+          (std::string_view(a.symbol) == std::string_view(b.symbol) ||
+           (std::string_view(a.operation) == std::string_view(b.operation) &&
+            std::string_view(a.kind) == std::string_view(b.kind))))
+        return false;
+  return true;
+}(), "host C signatures must map uniquely in both directions");
+} // namespace
+
+const CSignature *openshmem::lookupCSignature(StringRef symbol) {
+  for (const auto &sig : signatures)
+    if (sig.symbol == symbol)
+      return &sig;
+  return nullptr;
+}
+
+const CSignature *openshmem::lookupCSignature(StringRef operation,
+                                              StringRef kind) {
+  for (const auto &sig : signatures)
+    if (sig.operation == operation && sig.kind == kind)
+      return &sig;
+  return nullptr;
+}
+
+LogicalResult OpenSHMEMDialect::verifyOperationAttribute(Operation *op,
+                                                        NamedAttribute attr) {
+  if (attr.getName() != cABIAttrName)
+    return success();
+  auto module = dyn_cast<ModuleOp>(op);
+  auto abi = dyn_cast<DictionaryAttr>(attr.getValue());
+  if (!module || !abi)
+    return op->emitOpError("openshmem.c_abi must be a module dictionary");
+  for (NamedAttribute field : abi)
+    if (field.getName() != sizeTBitsKey && field.getName() != teamTypeKey)
+      return op->emitOpError("unknown openshmem.c_abi field ") << field.getName();
+
+  auto width = abi.getAs<IntegerAttr>(sizeTBitsKey);
+  if (!width || !width.getType().isSignlessInteger() ||
+      (width.getValue() != 32 && width.getValue() != 64))
+    return op->emitOpError("openshmem.c_abi requires size_t_bits of 32 or 64");
+  auto ptr = LLVM::LLVMPointerType::get(getContext());
+  if (Attribute team = abi.get(teamTypeKey)) {
+    auto type = dyn_cast<TypeAttr>(team);
+    if (!type || (type.getValue() != ptr &&
+                  !type.getValue().isSignlessInteger(32) &&
+                  !type.getValue().isSignlessInteger(64)))
+      return op->emitOpError("unsupported openshmem.c_abi.team_type");
+  }
+
+  // The supported host profiles use a pointer-sized size_t. Do not use the
+  // compiler host's pointer width when the input omits a target layout.
+  unsigned bits = width.getValue().getZExtValue();
+  if (module.getDataLayoutSpec() &&
+      DataLayout(module).getTypeSizeInBits(ptr) != bits)
+    return op->emitOpError("size_t_bits conflicts with module data layout");
+  if (auto layout = op->getAttrOfType<StringAttr>("llvm.data_layout")) {
+    auto dl = llvm::DataLayout::parse(layout.getValue());
+    if (!dl)
+      return op->emitOpError() << llvm::toString(dl.takeError());
+    if (dl->getPointerSizeInBits() != bits)
+      return op->emitOpError("size_t_bits conflicts with llvm.data_layout");
+  }
+  if (auto target = op->getAttrOfType<StringAttr>("llvm.target_triple")) {
+    llvm::Triple triple(target.getValue());
+    bool ilp32 = triple.isX32() || triple.isABIN32() || triple.isAArch64(32);
+    unsigned expected = ilp32 ? 32 : triple.getArchPointerBitWidth();
+    if (expected != bits)
+      return op->emitOpError("size_t_bits conflicts with llvm.target_triple");
+  }
+  return success();
+}

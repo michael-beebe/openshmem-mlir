@@ -7,6 +7,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -16,6 +19,55 @@
 
 using namespace mlir;
 using namespace mlir::openshmem;
+
+static LogicalResult verifyHostCall(Operation *op, StringRef kind, Value count,
+                                    Value team = {}) {
+  auto func = op->getParentOfType<FunctionOpInterface>();
+  if (!func || op->getParentOfType<gpu::LaunchOp>() ||
+      func->getParentOfType<gpu::GPUModuleOp>() || isa<gpu::GPUFuncOp>(func) ||
+      func->hasAttr("openshmem.device") || func->hasAttr("gpu.kernel") ||
+      func->hasAttr("nvvm.kernel") || func->hasAttr("rocdl.kernel"))
+    return op->emitOpError("requires a host function");
+  if (auto llvmFunc = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation())) {
+    auto cc = llvmFunc.getCConv();
+    if (cc == LLVM::CConv::PTX_Kernel || cc == LLVM::CConv::PTX_Device ||
+        cc == LLVM::CConv::AMDGPU_KERNEL)
+      return op->emitOpError("requires a host function");
+  }
+  if (!lookupCSignature(op->getName().getStringRef(), kind))
+    return op->emitOpError("unsupported C kind '") << kind << "'";
+  for (NamedAttribute attr : op->getDiscardableAttrs())
+    if (!attr.getName().strref().contains('.'))
+      return op->emitOpError("unsupported attribute ") << attr.getName();
+  auto module = op->getParentOfType<ModuleOp>();
+  auto abi = module ? module->getAttrOfType<DictionaryAttr>(cABIAttrName)
+                    : DictionaryAttr();
+  if (!abi)
+    return op->emitOpError("requires module dictionary openshmem.c_abi");
+  auto width = abi.getAs<IntegerAttr>(sizeTBitsKey);
+  if (!width || width.getValue() != count.getType().getIntOrFloatBitWidth())
+    return op->emitOpError("count type does not match openshmem.c_abi.size_t_bits");
+  if (team) {
+    auto type = abi.getAs<TypeAttr>(teamTypeKey);
+    if (!type)
+      return op->emitOpError("requires openshmem.c_abi.team_type");
+    if (type.getValue() != team.getType())
+      return op->emitOpError("team type does not match openshmem.c_abi.team_type");
+  }
+  return success();
+}
+
+LogicalResult CPutOp::verify() {
+  return verifyHostCall(*this, getKind(), getCount());
+}
+
+LogicalResult CGetOp::verify() {
+  return verifyHostCall(*this, getKind(), getCount());
+}
+
+LogicalResult CMaxReduceOp::verify() {
+  return verifyHostCall(*this, getKind(), getCount(), getTeam());
+}
 
 //===----------------------------------------------------------------------===//
 // RegionOp

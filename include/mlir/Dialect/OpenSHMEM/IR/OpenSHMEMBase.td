@@ -13,6 +13,11 @@ include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/EnumAttr.td"
 
+def OpenSHMEM_CPtr : Type<
+    CPred<"$_self == ::mlir::LLVM::LLVMPointerType::get($_self.getContext())">,
+    "default address space LLVM pointer", "::mlir::LLVM::LLVMPointerType">;
+def OpenSHMEM_CCount : AnyTypeOf<[I32, I64]>;
+
 //===----------------------------------------------------------------------===//
 // OpenSHMEM Dialect Definition
 //===----------------------------------------------------------------------===//
@@ -20,6 +25,7 @@ include "mlir/IR/EnumAttr.td"
 def OpenSHMEM_Dialect : Dialect {
   let name = "openshmem";
   let cppNamespace = "::mlir::openshmem";
+  let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
   let description = [{
     This dialect models the OpenSHMEM (Open Symmetric Hierarchical Memory) 
     programming model. It provides operations for one-sided communication
@@ -32,6 +38,7 @@ def OpenSHMEM_Dialect : Dialect {
 
   let useDefaultAttributePrinterParser = 1;
   let useDefaultTypePrinterParser = 1;
+  let hasOperationAttrVerify = 1;
 }
 
 //===----------------------------------------------------------------------===//

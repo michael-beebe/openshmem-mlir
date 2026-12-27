@@ -1,0 +1,39 @@
+//===- CABI.h - OpenSHMEM host C signatures ---------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MLIR_DIALECT_OPENSHMEM_IR_CABI_H
+#define MLIR_DIALECT_OPENSHMEM_IR_CABI_H
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
+
+namespace mlir::openshmem {
+
+inline constexpr llvm::StringLiteral cABIAttrName = "openshmem.c_abi";
+inline constexpr llvm::StringLiteral sizeTBitsKey = "size_t_bits";
+inline constexpr llvm::StringLiteral teamTypeKey = "team_type";
+
+enum class CArgument { Team, Destination, Source, Count, PE };
+enum class CResult { Void, Int };
+
+struct CSignature {
+  llvm::StringRef symbol;
+  llvm::StringRef operation;
+  llvm::StringRef kind;
+  llvm::ArrayRef<CArgument> arguments;
+  CResult result;
+};
+
+/// Exact external name for recognition; registered op name and kind for emission.
+const CSignature *lookupCSignature(llvm::StringRef symbol);
+const CSignature *lookupCSignature(llvm::StringRef operation,
+                                   llvm::StringRef kind);
+
+} // namespace mlir::openshmem
+
+#endif
