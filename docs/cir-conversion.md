@@ -386,6 +386,12 @@ for config in cir plain; do
   done
   BUILD_DIR="$PWD/build/$config" ./scripts/test_conversion.sh --toolchain upstream
   lower=test/Conversion/OpenSHMEMToLLVM
+  dialect=test/Dialect/openshmemops.mlir
+  "$driver" "$dialect" | "$driver" | "$prefix/bin/FileCheck" "$dialect"
+  "$driver" "$lower/collectives-lower.mlir" --convert-openshmem-to-llvm |
+    "$prefix/bin/FileCheck" "$lower/collectives-lower.mlir"
+  "$driver" "$lower/rma-symbols.mlir" --convert-openshmem-to-llvm --verify-diagnostics |
+    "$prefix/bin/FileCheck" "$lower/rma-symbols.mlir"
   "$driver" test/Dialect/c-host-invalid.mlir --split-input-file --verify-diagnostics -o /dev/null
   "$driver" "$lower/c-host.mlir" --convert-openshmem-to-llvm |
     "$prefix/bin/mlir-opt" --reconcile-unrealized-casts |

@@ -67,9 +67,19 @@ LLVM: llvm.call @shmem_finalize()
 LLVM: llvm.load %[[NPES]]
 
 IR-LABEL: @main(
+IR: %[[ME:[0-9]+]] = call i32 @shmem_my_pe()
 IR: store i32 42, ptr %[[VALUE:[0-9]+]],
 IR: store i32 -2, ptr %[[REPLY:[0-9]+]],
+IR: call void @shmem_barrier_all()
 IR: call void @shmem_int_put(ptr @slot, ptr %[[VALUE]], i64 1, i32 1)
-IR: store i32 43, ptr @slot,
+IR: call void @shmem_barrier_all()
+IR: %[[IS_PE1:[0-9]+]] = icmp eq i32 %[[ME]], 1{{$}}
+IR-NEXT: br i1 %[[IS_PE1]], label %[[RESPOND:[0-9]+]], label %[[DONE:[0-9]+]]
+IR: {{^}}[[RESPOND]]:
+IR-NEXT: load i32, ptr @slot,
+IR-NEXT: store i32 43, ptr @slot,
+IR-NEXT: br label %[[DONE]]{{$}}
+IR: {{^}}[[DONE]]:
+IR: call void @shmem_barrier_all()
 IR: call void @shmem_int_get(ptr %[[REPLY]], ptr @slot, i64 1, i32 1)
 IR: load i32, ptr %[[REPLY]],
