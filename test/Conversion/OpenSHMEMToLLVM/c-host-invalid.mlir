@@ -9,6 +9,15 @@ module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
   }
 }
 // -----
+module attributes {llvm.data_layout = "e-p:64:64-i32:64"} {
+  llvm.func @query_layout() -> i32 {
+    // expected-error@+2 {{unsupported OpenSHMEM host data layout}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.n_pes'}}
+    %size = openshmem.n_pes : i32
+    llvm.return %size : i32
+  }
+}
+// -----
 llvm.func @unused_wide_pe() {
   // expected-error@+2 {{expected i32 query result, got 'i64'}}
   // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}

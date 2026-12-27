@@ -65,28 +65,6 @@ const CSignature *openshmem::lookupCSignature(StringRef operation,
   return nullptr;
 }
 
-LogicalResult openshmem::verifyCIntTarget(ModuleOp module, Operation *op,
-                                         unsigned sizeTBits) {
-  auto cir = module->getAttr("cir.triple");
-  auto target = module->getAttr("llvm.target_triple");
-  if (!cir && !target && !sizeTBits)
-    return success();
-  if (cir && target && cir != target)
-    return op->emitOpError("cir.triple conflicts with llvm.target_triple");
-  auto name = dyn_cast_or_null<StringAttr>(target ? target : cir);
-  if (!name)
-    return op->emitOpError("openshmem.c_abi requires a host triple and data layout");
-
-  // RV64, for example, requires signext on C int parameters and results.
-  llvm::Triple triple(name.getValue());
-  if (!triple.isOSLinux() || triple.getEnvironment() != llvm::Triple::GNU ||
-      (!triple.isX86() && triple.getArch() != llvm::Triple::aarch64))
-    return op->emitOpError("unsupported OpenSHMEM host target ") << name;
-  if (sizeTBits && triple.getArchPointerBitWidth() != sizeTBits)
-    return op->emitOpError("size_t_bits conflicts with target triple");
-  return success();
-}
-
 LogicalResult OpenSHMEMDialect::verifyOperationAttribute(Operation *op,
                                                         NamedAttribute attr) {
   if (attr.getName() != cABIAttrName)
@@ -103,8 +81,8 @@ LogicalResult OpenSHMEMDialect::verifyOperationAttribute(Operation *op,
   if (!width || !width.getType().isSignlessInteger() ||
       (width.getValue() != 32 && width.getValue() != 64))
     return op->emitOpError("openshmem.c_abi requires size_t_bits of 32 or 64");
-  auto ptr = LLVM::LLVMPointerType::get(getContext());
   if (Attribute team = abi.get(teamTypeKey)) {
+    auto ptr = LLVM::LLVMPointerType::get(getContext());
     auto type = dyn_cast<TypeAttr>(team);
     if (!type || (type.getValue() != ptr &&
                   !type.getValue().isSignlessInteger(32) &&
@@ -112,34 +90,55 @@ LogicalResult OpenSHMEMDialect::verifyOperationAttribute(Operation *op,
       return op->emitOpError("unsupported openshmem.c_abi.team_type");
   }
 
-  unsigned bits = width.getValue().getZExtValue();
-  if (failed(verifyCIntTarget(module, op, bits)))
-    return failure();
-  auto layout = op->getAttrOfType<StringAttr>("llvm.data_layout");
-  if (!module.getDataLayoutSpec() && !layout)
+  return verifyCIntTarget(module, op, width.getValue().getZExtValue());
+}
+
+LogicalResult openshmem::verifyCIntTarget(ModuleOp module, Operation *op,
+                                         unsigned bits) {
+  auto cir = module->getAttr("cir.triple");
+  auto target = module->getAttr("llvm.target_triple");
+  if (cir && target && cir != target)
+    return op->emitOpError("cir.triple conflicts with llvm.target_triple");
+  auto name = dyn_cast_or_null<StringAttr>(target ? target : cir);
+  auto layout = module->getAttrOfType<StringAttr>("llvm.data_layout");
+  if (bits && (!name || (!module.getDataLayoutSpec() && !layout)))
     return op->emitOpError(
         "openshmem.c_abi requires a host triple and data layout");
+  if (cir || target) {
+    if (!name)
+      return op->emitOpError("expected a string host target triple");
+    // RV64, for example, requires signext on C int parameters and results.
+    llvm::Triple triple(name.getValue());
+    if (!triple.isOSLinux() || triple.getEnvironment() != llvm::Triple::GNU ||
+        (!triple.isX86() && triple.getArch() != llvm::Triple::aarch64))
+      return op->emitOpError("unsupported OpenSHMEM host target ") << name;
+    if (bits && triple.getArchPointerBitWidth() != bits)
+      return op->emitOpError("size_t_bits conflicts with target triple");
+  }
+
   // The ABI alignment determines the stride of i32 array elements in LLVM.
   if (module.getDataLayoutSpec()) {
+    auto *ctx = module.getContext();
+    auto ptr = LLVM::LLVMPointerType::get(ctx);
     DataLayout dl(module);
-    if (dl.getTypeSizeInBits(ptr) != bits)
+    if (bits && dl.getTypeSizeInBits(ptr) != bits)
       return op->emitOpError("size_t_bits conflicts with module data layout");
     auto endian = dl.getEndianness();
-    if ((endian && endian != StringAttr::get(getContext(), "little")) ||
-        dl.getTypeABIAlignment(IntegerType::get(getContext(), 32)) != 4 ||
-        dl.getTypeABIAlignment(ptr) != bits / 8 ||
-        dl.getTypeIndexBitwidth(ptr) != bits)
+    if ((endian && endian != StringAttr::get(ctx, "little")) ||
+        dl.getTypeABIAlignment(IntegerType::get(ctx, 32)) != 4 ||
+        (bits && (dl.getTypeABIAlignment(ptr) != bits / 8 ||
+                  dl.getTypeIndexBitwidth(ptr) != bits)))
       return op->emitOpError("unsupported OpenSHMEM host data layout");
   }
   if (layout) {
     auto dl = llvm::DataLayout::parse(layout.getValue());
     if (!dl)
       return op->emitOpError() << llvm::toString(dl.takeError());
-    if (dl->getPointerSizeInBits() != bits)
+    if (bits && dl->getPointerSizeInBits() != bits)
       return op->emitOpError("size_t_bits conflicts with llvm.data_layout");
-    if (!dl->isLittleEndian() || dl->getIndexSizeInBits(0) != bits ||
-        dl->getABIIntegerTypeAlignment(32).value() != 4 ||
-        dl->getPointerABIAlignment(0).value() != bits / 8)
+    if (!dl->isLittleEndian() || dl->getABIIntegerTypeAlignment(32).value() != 4 ||
+        (bits && (dl->getIndexSizeInBits(0) != bits ||
+                  dl->getPointerABIAlignment(0).value() != bits / 8)))
       return op->emitOpError("unsupported OpenSHMEM host data layout");
   }
   return success();
