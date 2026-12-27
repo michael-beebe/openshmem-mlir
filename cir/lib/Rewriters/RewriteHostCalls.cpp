@@ -97,8 +97,11 @@ LogicalResult checkHostCalls(ModuleOp module) {
   Type team;
   bool typed = false;
   SymbolTableCollection symbols;
-  auto result = module.walk([&](::cir::CallOp call) {
-    if (!call.getCallee())
+  auto result = module.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (op != module.getOperation() && isa<ModuleOp>(op))
+      return WalkResult::skip();
+    auto call = dyn_cast<::cir::CallOp>(op);
+    if (!call || !call.getCallee())
       return WalkResult::advance();
     const CSignature *sig = lookupCSignature(*call.getCallee());
     if (!sig)

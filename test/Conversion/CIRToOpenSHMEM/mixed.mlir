@@ -21,6 +21,17 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     cir.return
   }
 
+  // CHECK-LABEL: module @inner
+  // CHECK-SAME: openshmem.c_abi = {size_t_bits = 32 : i32}
+  // CHECK: openshmem.c_get(
+  module @inner attributes {cir.triple = "i386-unknown-linux-gnu", llvm.data_layout = "e-p:32:32"} {
+    cir.func private @shmem_int_get(!p, !p, !cir.int<u, 32>, !s)
+    cir.func @transfer(%d: !p, %s: !p, %n: !cir.int<u, 32>, %pe: !s) {
+      cir.call @shmem_int_get(%d, %s, %n, %pe) : (!p, !p, !cir.int<u, 32>, !s) -> ()
+      cir.return
+    }
+  }
+
   func.func private @shmem_calloc()
   func.func private @shmem_realloc()
   func.func private @shmem_align()
@@ -28,6 +39,9 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
   func.func private @shmem_float_get(!llvm.ptr, !llvm.ptr, i64, i32)
   func.func private @shmem_put32(!llvm.ptr, !llvm.ptr, i64, i32)
   func.func private @shmem_int_atomic_add(!llvm.ptr, i32, i32)
+  func.func private @shmem_atomic_and(!llvm.ptr, i32, i32)
+  func.func private @shmem_ctx_atomic_and(!llvm.ptr, !llvm.ptr, i32, i32)
+  func.func private @shmem_put_signal()
   func.func private @shmem_vendor_put()
   // CHECK-LABEL: func.func @annotations(
   func.func @annotations(%d: !llvm.ptr, %s: !llvm.ptr, %n: i64, %pe: i32) {
@@ -42,10 +56,16 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     // CHECK: call @shmem_float_get({{.*}}) {openshmem.api_call = "shmem_float_get", openshmem.category = 2 : i32}
     // CHECK: call @shmem_put32({{.*}}) {openshmem.api_call = "shmem_put32", openshmem.category = 2 : i32}
     // CHECK: call @shmem_int_atomic_add({{.*}}) {openshmem.api_call = "shmem_int_atomic_add", openshmem.category = 3 : i32}
+    // CHECK: call @shmem_atomic_and({{.*}}) {openshmem.api_call = "shmem_atomic_and", openshmem.category = 3 : i32}
+    // CHECK: call @shmem_ctx_atomic_and({{.*}}) {openshmem.api_call = "shmem_ctx_atomic_and", openshmem.category = 3 : i32}
+    // CHECK: call @shmem_put_signal() {openshmem.api_call = "shmem_put_signal", openshmem.category = 2 : i32}
     // CHECK: call @shmem_vendor_put() : () -> ()
     func.call @shmem_float_get(%d, %s, %n, %pe) : (!llvm.ptr, !llvm.ptr, i64, i32) -> ()
     func.call @shmem_put32(%d, %s, %n, %pe) : (!llvm.ptr, !llvm.ptr, i64, i32) -> ()
     func.call @shmem_int_atomic_add(%d, %pe, %pe) : (!llvm.ptr, i32, i32) -> ()
+    func.call @shmem_atomic_and(%d, %pe, %pe) : (!llvm.ptr, i32, i32) -> ()
+    func.call @shmem_ctx_atomic_and(%s, %d, %pe, %pe) : (!llvm.ptr, !llvm.ptr, i32, i32) -> ()
+    func.call @shmem_put_signal() : () -> ()
     func.call @shmem_vendor_put() : () -> ()
     return
   }

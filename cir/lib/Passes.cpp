@@ -60,7 +60,12 @@ struct PrepareBridges : PassWrapper<PrepareBridges, OperationPass<ModuleOp>> {
     // as newly recognized calls before converting their CIR users.
     auto cInt = ::cir::IntType::get(&getContext(), 32, true);
     getOperation().walk([&](Operation *op) {
-      if (!isa<MyPeOp, NPesOp>(op) || op->getResult(0).getType() != cInt)
+      if (!isa<MyPeOp, NPesOp>(op))
+        return;
+      // Direct lowering can overwrite llvm.target_triple with cir.triple.
+      if (failed(verifyCIntTarget(op->getParentOfType<ModuleOp>(), op)))
+        return signalPassFailure();
+      if (op->getResult(0).getType() != cInt)
         return;
       Value result = op->getResult(0);
       result.setType(rewriter.getI32Type());
@@ -253,32 +258,35 @@ OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
       "ushort", "int", "uint", "long", "ulong", "longlong", "ulonglong",
       "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64",
       "uint64", "size", "ptrdiff", "complexf", "complexd"};
-  if (!llvm::is_contained(types, type)) {
-    if (type.consume_front("broadcast") || type.consume_front("collect") ||
-        type.consume_front("fcollect"))
-      return op.empty() && (type == "32" || type == "64" || type == "mem")
-                 ? Category::Collectives
-                 : Category::Unknown;
-    bool put = type.consume_front("put");
-    if (!put && !type.consume_front("get"))
-      return Category::Unknown;
-    if (!op.empty() && op != "nbi" &&
-        !(put && (op == "signal" || op == "signal_nbi")))
-      return Category::Unknown;
-    return llvm::StringSwitch<Category>(type)
-        .Cases("8", "16", "32", "64", "128", Category::RMA)
-        .Case("mem", Category::RMA)
-        .Default(Category::Unknown);
-  }
-  if (op == "atomic_and")
+  bool typed = llvm::is_contained(types, type);
+  StringRef name = typed ? op : functionName;
+  if (name == "atomic_and")
     return Category::Atomics;
-  if (op == "put_signal" || op == "put_signal_nbi")
+  if (name == "put_signal" || name == "put_signal_nbi")
     return Category::RMA;
-  if (op.starts_with("atomic_") || op.ends_with("_reduce") ||
-      op == "broadcast" || op == "collect" || op == "fcollect" ||
-      op == "put" || op == "get" || op == "put_nbi" || op == "get_nbi")
-    return classifyCIRRewrite(("shmem_" + op).str());
-  return Category::Unknown;
+  if (typed) {
+    if (op.starts_with("atomic_") || op.ends_with("_reduce") ||
+        op == "broadcast" || op == "collect" || op == "fcollect" ||
+        op == "put" || op == "get" || op == "put_nbi" || op == "get_nbi")
+      return classifyCIRRewrite(("shmem_" + op).str());
+    return Category::Unknown;
+  }
+
+  if (type.consume_front("broadcast") || type.consume_front("collect") ||
+      type.consume_front("fcollect"))
+    return op.empty() && (type == "32" || type == "64" || type == "mem")
+               ? Category::Collectives
+               : Category::Unknown;
+  bool put = type.consume_front("put");
+  if (!put && !type.consume_front("get"))
+    return Category::Unknown;
+  if (!op.empty() && op != "nbi" &&
+      !(put && (op == "signal" || op == "signal_nbi")))
+    return Category::Unknown;
+  return llvm::StringSwitch<Category>(type)
+      .Cases("8", "16", "32", "64", "128", Category::RMA)
+      .Case("mem", Category::RMA)
+      .Default(Category::Unknown);
 }
 
 StringRef getOpenSHMEMDialectOpName(StringRef apiFunction) {
@@ -308,7 +316,11 @@ struct ConvertCIRToOpenSHMEMPass
     target.addLegalDialect<BuiltinDialect>();
     target.addLegalDialect<::cir::CIRDialect>();
 
-    if (failed(checkHostCalls(module)))
+    auto checked = module.walk([](ModuleOp scope) {
+      return failed(checkHostCalls(scope)) ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+    });
+    if (checked.wasInterrupted())
       return signalPassFailure();
 
     auto selected = [](::cir::CallOp call) {

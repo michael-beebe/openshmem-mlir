@@ -65,6 +65,16 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     cir.call @shmem_finalize() : () -> ()
     cir.return %pe : !s
   }
+  cir.func private @shmem_int_put(!p, !p, !n, !s)
+  cir.func private @shmem_int_get(!p, !p, !n, !s)
+  // LLVM-LABEL: llvm.func @exchange(
+  // LLVM: llvm.call @shmem_int_put(%arg0, %arg1, %arg2, %arg3)
+  // LLVM-NEXT: llvm.call @shmem_int_get(%arg1, %arg0, %arg2, %arg3)
+  cir.func @exchange(%dst: !p, %src: !p, %n: !n, %pe: !s) {
+    cir.call @shmem_int_put(%dst, %src, %n, %pe) : (!p, !p, !n, !s) -> ()
+    cir.call @shmem_int_get(%src, %dst, %n, %pe) : (!p, !p, !n, !s) -> ()
+    cir.return
+  }
   // CHECK-LABEL: cir.func @wide(
   // LLVM-LABEL: llvm.func @wide(
   // LLVM: %[[COUNT:[0-9]+]] = llvm.mlir.constant(4294967296 : i64)

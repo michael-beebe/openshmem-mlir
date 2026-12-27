@@ -94,6 +94,8 @@ fixture=test/Conversion/CIRToOpenSHMEM/c-host.mlir
 "$check" "$fixture" --check-prefix=LLVM < "$out/uses.llvm.mlir"
 "$driver" "${fixture%.mlir}-invalid.mlir" --convert-cir-to-openshmem \
   --split-input-file --verify-diagnostics -o /dev/null
+"$driver" test/Conversion/CIRToLLVM/bridges-invalid.mlir --cir-to-llvm \
+  --split-input-file --verify-diagnostics -o /dev/null
 "$driver" examples/2.hello_shmem.openshmem.mlir --cir-to-llvm \
   -o "$out/legacy.partial-llvm.mlir"
 for input in "$out/legacy.partial-llvm.mlir" examples/3.hello_shmem.partial-llvm.mlir; do

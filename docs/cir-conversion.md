@@ -268,6 +268,10 @@ address spaces, resize integers or repair lost SSA uses. If a future
 toolchain requires a Clang fork, revisit [recognition](#pipeline) rather
 than bypassing the mixed-IR check.
 
+The legacy `shmem_malloc` and `shmem_free` rewrites produce `index` and
+memref casts that stage 3 cannot lower. This includes a typed put into a
+`shmem_malloc` buffer. The two-PE fixtures use static symmetric storage.
+
 The probe checks the same team, pointer computations, dynamic count and
 status at stage 3 and after LLVM translation. `opt -passes=mem2reg` on a
 copy of the LLVM IR exposes the two one-element `i32` offsets and the
@@ -371,7 +375,16 @@ for config in cir plain; do
   driver=build/$config/bin/shmem-mlir-opt
   "$driver" --help | grep -E 'cir-to-|convert-openshmem-to-llvm'
   BUILD_DIR="$PWD/build/$config" ./scripts/test_conversion.sh --toolchain upstream
-  setup=test/Conversion/OpenSHMEMToLLVM/setup-lower.mlir
+  lower=test/Conversion/OpenSHMEMToLLVM
+  "$driver" test/Dialect/c-host-invalid.mlir --split-input-file --verify-diagnostics -o /dev/null
+  "$driver" "$lower/c-host.mlir" --convert-openshmem-to-llvm |
+    "$prefix/bin/mlir-opt" --reconcile-unrealized-casts |
+    "$prefix/bin/mlir-translate" --mlir-to-llvmir |
+    "$prefix/bin/FileCheck" "$lower/c-host.mlir" --implicit-check-not='call {{.*}}@shmem_'
+  "$driver" "$lower/c-host-targets.mlir" --split-input-file --convert-openshmem-to-llvm |
+    "$prefix/bin/FileCheck" "$lower/c-host-targets.mlir" --implicit-check-not=openshmem. \
+      --implicit-check-not=unrealized_conversion_cast --implicit-check-not='llvm.call @shmem_'
+  setup=$lower/setup-lower.mlir
   "$driver" "$setup" --convert-openshmem-to-llvm |
     "$prefix/bin/FileCheck" "$setup" --implicit-check-not=openshmem.region \
       --implicit-check-not='llvm.call @shmem_'
