@@ -117,6 +117,8 @@ struct CHostLowering : ConvertOpToLLVMPattern<Op> {
                       ? Type(rewriter.getI32Type())
                       : LLVM::LLVMVoidType::get(rewriter.getContext());
     if (isa<MyPeOp, NPesOp>(op.getOperation())) {
+      if (failed(verifyCIntTarget(module, op)))
+        return failure();
       Type actual = op->getResult(0).getType();
       if (actual != result && !isLegacyQueryResult(actual))
         return op.emitOpError("expected i32 query result, got ") << actual;

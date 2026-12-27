@@ -14,6 +14,7 @@
 #include "llvm/ADT/StringRef.h"
 
 namespace mlir {
+class ModuleOp;
 class Operation;
 
 namespace openshmem {
@@ -37,6 +38,10 @@ struct CSignature {
 const CSignature *lookupCSignature(llvm::StringRef symbol);
 const CSignature *lookupCSignature(llvm::StringRef operation,
                                    llvm::StringRef kind);
+
+/// Queries have no size_t operand and may occur in target-independent IR.
+LogicalResult verifyCIntTarget(ModuleOp module, Operation *op,
+                               unsigned sizeTBits = 0);
 
 /// Check the enclosing execution context independently of typed ABI metadata.
 LogicalResult verifyHostPlacement(Operation *op);

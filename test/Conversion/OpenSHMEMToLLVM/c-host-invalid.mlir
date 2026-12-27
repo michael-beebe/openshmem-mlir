@@ -1,5 +1,14 @@
 // RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --split-input-file --verify-diagnostics
 
+module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
+  llvm.func @query_only() -> i32 {
+    // expected-error@+2 {{unsupported OpenSHMEM host target}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+    %pe = openshmem.my_pe : i32
+    llvm.return %pe : i32
+  }
+}
+// -----
 llvm.func @unused_wide_pe() {
   // expected-error@+2 {{expected i32 query result, got 'i64'}}
   // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
