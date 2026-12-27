@@ -12,6 +12,21 @@
 include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEMBase.td"
 include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEMTypes.td"
 
+class OpenSHMEM_CRMAOp<string mnemonic> : OpenSHMEM_Op<mnemonic> {
+  let arguments = (ins OpenSHMEM_CPtr:$dest, OpenSHMEM_CPtr:$source,
+                       OpenSHMEM_CCount:$count, I32:$pe, StrAttr:$kind);
+  let assemblyFormat = "`(` operands `)` attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def OpenSHMEM_CPutOp : OpenSHMEM_CRMAOp<"c_put"> {
+  let summary = "Host C blocking put to a symmetric destination";
+}
+
+def OpenSHMEM_CGetOp : OpenSHMEM_CRMAOp<"c_get"> {
+  let summary = "Host C blocking get from a symmetric source";
+}
+
 //===----------------------------------------------------------------------===//
 // Simplified RMA Operations
 //

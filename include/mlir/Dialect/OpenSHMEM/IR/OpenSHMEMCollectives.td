@@ -11,6 +11,16 @@
 
 include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEMBase.td"
 
+def OpenSHMEM_CMaxReduceOp : OpenSHMEM_Op<"c_max_reduce"> {
+  let summary = "Host C maximum reduction on symmetric buffers, returning status";
+  let arguments = (ins AnyTypeOf<[OpenSHMEM_CPtr, I32, I64]>:$team,
+                       OpenSHMEM_CPtr:$dest, OpenSHMEM_CPtr:$source,
+                       OpenSHMEM_CCount:$count, StrAttr:$kind);
+  let results = (outs I32:$status);
+  let assemblyFormat = "`(` operands `)` attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // AlltoallmemOp
 //===----------------------------------------------------------------------===//

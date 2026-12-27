@@ -1,4 +1,5 @@
 add_mlir_dialect_library(MLIROpenSHMEMDialect
+  CABI.cpp
   OpenSHMEM.cpp
   OpenSHMEMOps.cpp
   ShmemgOps.cpp
@@ -12,7 +13,12 @@ add_mlir_dialect_library(MLIROpenSHMEMDialect
   MLIROpenSHMEMTypesIncGen
   MLIROpenSHMEMAttrsIncGen
 
+  LINK_COMPONENTS
+  Core
+  TargetParser
+
   LINK_LIBS PUBLIC
+  MLIRDataLayoutInterfaces
   MLIRDialect
   MLIRGPUDialect
   MLIRIR

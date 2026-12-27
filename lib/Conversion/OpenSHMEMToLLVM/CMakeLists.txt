@@ -23,6 +23,7 @@ add_mlir_conversion_library(MLIROpenSHMEMToLLVM
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
+  MLIRAsmParser
   MLIRLLVMCommonConversion
   MLIRLLVMDialect
   MLIROpenSHMEMDialect

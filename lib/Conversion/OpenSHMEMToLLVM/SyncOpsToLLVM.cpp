@@ -20,33 +20,6 @@ using namespace mlir::openshmem;
 namespace {
 
 //===----------------------------------------------------------------------===//
-// BarrierAllOp Lowering
-//===----------------------------------------------------------------------===//
-
-struct BarrierAllOpLowering
-    : public ConvertOpToLLVMPattern<openshmem::BarrierAllOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
-
-  LogicalResult
-  matchAndRewrite(openshmem::BarrierAllOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-
-    // void shmem_barrier_all(void)
-    auto funcType = LLVM::LLVMFunctionType::get(
-        mlir::LLVM::LLVMVoidType::get(rewriter.getContext()), {});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_barrier_all", funcType);
-
-    // Replace with function call
-    rewriter.create<LLVM::CallOp>(loc, funcDecl, ValueRange{});
-    rewriter.eraseOp(op);
-    return success();
-  }
-};
-
-//===----------------------------------------------------------------------===//
 // QuietOp Lowering
 //===----------------------------------------------------------------------===//
 
@@ -112,6 +85,5 @@ struct BarrierOpLowering : public ConvertOpToLLVMPattern<openshmem::BarrierOp> {
 
 void openshmem::populateSyncOpsToLLVMConversionPatterns(
     LLVMTypeConverter &converter, RewritePatternSet &patterns) {
-  patterns.add<BarrierAllOpLowering, QuietOpLowering, BarrierOpLowering>(
-      converter);
+  patterns.add<QuietOpLowering, BarrierOpLowering>(converter);
 }

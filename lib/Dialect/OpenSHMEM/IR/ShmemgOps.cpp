@@ -1,6 +1,5 @@
 #include "mlir/Dialect/OpenSHMEM/IR/ShmemgOps.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "Device.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Matchers.h"
@@ -39,19 +38,6 @@ Type scalarType(Builder &b, StringRef kind, Family family) {
       .Cases("long", "ulong", "longlong", "ulonglong", b.getI64Type())
       .Cases("int64", "uint64", "size", "ptrdiff", b.getI64Type())
       .Default({});
-}
-
-bool isDeviceFunction(FunctionOpInterface func) {
-  if (auto llvmFunc = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation())) {
-    auto cc = llvmFunc.getCConv();
-    if (cc == LLVM::CConv::PTX_Kernel || cc == LLVM::CConv::PTX_Device ||
-        cc == LLVM::CConv::AMDGPU_KERNEL)
-      return true;
-  }
-  return func->getParentOfType<gpu::GPUModuleOp>() ||
-         func->hasAttrOfType<UnitAttr>("openshmem.device") ||
-         func->hasAttr("gpu.kernel") || func->hasAttr("nvvm.kernel") ||
-         func->hasAttr("rocdl.kernel");
 }
 
 LogicalResult verifyShmemg(Operation *op, bool host, Family family, bool groups) {
