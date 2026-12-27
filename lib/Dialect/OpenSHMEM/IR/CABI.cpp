@@ -114,6 +114,7 @@ LogicalResult openshmem::verifyCIntTarget(ModuleOp module, Operation *op,
       return op->emitOpError("unsupported OpenSHMEM host target ") << name;
     if (bits && triple.getArchPointerBitWidth() != bits)
       return op->emitOpError("size_t_bits conflicts with target triple");
+    bits = triple.getArchPointerBitWidth();
   }
 
   // The ABI alignment determines the stride of i32 array elements in LLVM.
