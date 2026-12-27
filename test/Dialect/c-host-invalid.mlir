@@ -17,6 +17,12 @@ module attributes {openshmem.c_abi = {size_t_bits = 64}} {}
 // expected-error@+1 {{unsupported OpenSHMEM host data layout}}
 module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "E-p:64:64", openshmem.c_abi = {size_t_bits = 64}} {}
 // -----
+// expected-error@+1 {{unsupported OpenSHMEM host data layout}}
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64-i32:64", openshmem.c_abi = {size_t_bits = 64}} {}
+// -----
+// expected-error@+1 {{unsupported OpenSHMEM host data layout}}
+module attributes {cir.triple = "x86_64-pc-linux-gnu", dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i32 = dense<64> : vector<2xi64>>, openshmem.c_abi = {size_t_bits = 64}} {}
+// -----
 // expected-error@+1 {{cir.triple conflicts with llvm.target_triple}}
 module attributes {cir.triple = "nvptx64-nvidia-cuda", llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64", openshmem.c_abi = {size_t_bits = 64}} {}
 // -----
