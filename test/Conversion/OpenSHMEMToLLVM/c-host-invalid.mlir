@@ -18,6 +18,24 @@ module attributes {llvm.data_layout = "e-p:64:64-i32:64"} {
   }
 }
 // -----
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:32:32"} {
+  llvm.func @query_pointer_width() -> i32 {
+    // expected-error@+2 {{conflicts with llvm.data_layout}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+    %pe = openshmem.my_pe : i32
+    llvm.return %pe : i32
+  }
+}
+// -----
+module attributes {cir.triple = "x86_64-pc-linux-gnu", dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<32> : vector<4xi64>>} {
+  llvm.func @query_pointer_width() -> i32 {
+    // expected-error@+2 {{conflicts with module data layout}}
+    // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+    %pe = openshmem.my_pe : i32
+    llvm.return %pe : i32
+  }
+}
+// -----
 llvm.func @unused_wide_pe() {
   // expected-error@+2 {{expected i32 query result, got 'i64'}}
   // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
