@@ -32,19 +32,36 @@ REWRITE: openshmem.finalize
 
 LLVM-LABEL: llvm.func @main(
 LLVM: llvm.call @shmem_init()
-LLVM: llvm.call @shmem_my_pe()
+LLVM: %[[PE:[0-9]+]] = llvm.call @shmem_my_pe()
+LLVM: llvm.store %[[PE]], %[[ME:[0-9]+]]
 LLVM: %[[N:[0-9]+]] = llvm.call @shmem_n_pes()
 LLVM: llvm.store %[[N]], %[[NPES:[0-9]+]]
 LLVM: llvm.call @shmem_barrier_all()
-LLVM: llvm.cond_br
+LLVM: %[[PUT_PE:[0-9]+]] = llvm.load %[[ME]]
+LLVM: %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i32)
+LLVM: %[[PUT_COND:[0-9]+]] = llvm.icmp "eq" %[[PUT_PE]], %[[ZERO]]
+LLVM: llvm.cond_br %[[PUT_COND]], ^[[PUT:bb[0-9]+]], ^[[AFTER_PUT:bb[0-9]+]]
+LLVM-NEXT: ^[[PUT]]:
+LLVM-NOT: {{\^bb[0-9]+:}}
 LLVM: llvm.call @shmem_int_put(
+LLVM-NEXT: llvm.br ^[[AFTER_PUT]]
+LLVM-NEXT: ^[[AFTER_PUT]]:
 LLVM: llvm.call @shmem_barrier_all()
 LLVM: llvm.cond_br
 LLVM: llvm.store
 LLVM: llvm.call @shmem_barrier_all()
-LLVM: llvm.cond_br
+LLVM: %[[GET_PE:[0-9]+]] = llvm.load %[[ME]]
+LLVM: %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i32)
+LLVM: %[[GET_COND:[0-9]+]] = llvm.icmp "eq" %[[GET_PE]], %[[ZERO]]
+LLVM: llvm.cond_br %[[GET_COND]], ^[[GET:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+LLVM-NEXT: ^[[GET]]:
+LLVM-NOT: {{\^bb[0-9]+:}}
 LLVM: llvm.call @shmem_int_get(
 LLVM: llvm.call @printf(
+LLVM-NEXT: llvm.br ^[[JOIN:bb[0-9]+]]
+LLVM-NEXT: ^[[ELSE]]:
 LLVM: llvm.call @printf(
+LLVM-NEXT: llvm.br ^[[JOIN]]
+LLVM-NEXT: ^[[JOIN]]:
 LLVM: llvm.call @shmem_finalize()
 LLVM: llvm.load %[[NPES]]

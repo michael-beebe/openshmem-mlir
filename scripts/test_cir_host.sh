@@ -82,6 +82,10 @@ run() {
 
 probe=test/Conversion/CIRToOpenSHMEM/offset.c
 run offset "$probe" "$probe"
+mixed=test/Conversion/CIRToOpenSHMEM/mixed.mlir
+"$driver" "$mixed" --openshmem-recognition --convert-cir-to-openshmem \
+  -o "$out/mixed.mlir"
+"$check" "$mixed" < "$out/mixed.mlir"
 fixture=test/Conversion/CIRToOpenSHMEM/c-host.mlir
 "$driver" "$fixture" --convert-cir-to-openshmem -o "$out/uses.mlir"
 "$check" "$fixture" --implicit-check-not=openshmem.region < "$out/uses.mlir"

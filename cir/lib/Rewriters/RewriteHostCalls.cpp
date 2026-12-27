@@ -129,12 +129,20 @@ LogicalResult checkHostCalls(ModuleOp module) {
 
   Builder builder(module.getContext());
   NamedAttrList fields;
-  fields.set(sizeTBitsKey, builder.getI32IntegerAttr(bits));
-  if (team)
-    fields.set(teamTypeKey, TypeAttr::get(lowerHostScalar(team)));
+  if (auto old = module->getAttrOfType<DictionaryAttr>(cABIAttrName)) {
+    auto width = old.getAs<IntegerAttr>(sizeTBitsKey);
+    if (!width || width.getValue() != bits)
+      return module.emitOpError("conflicting openshmem.c_abi.size_t_bits");
+    fields.assign(old.getValue());
+  } else {
+    fields.set(sizeTBitsKey, builder.getI32IntegerAttr(bits));
+  }
+  if (team) {
+    auto type = TypeAttr::get(lowerHostScalar(team));
+    if (Attribute old = fields.set(teamTypeKey, type); old && old != type)
+      return module.emitOpError("conflicting openshmem.c_abi.team_type");
+  }
   auto abi = fields.getDictionary(module.getContext());
-  if (Attribute old = module->getAttr(cABIAttrName); old && old != abi)
-    return module.emitOpError("conflicting openshmem.c_abi");
   auto *dialect = module.getContext()->getLoadedDialect<OpenSHMEMDialect>();
   if (failed(dialect->verifyOperationAttribute(
           module, builder.getNamedAttr(cABIAttrName, abi))))

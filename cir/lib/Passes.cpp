@@ -190,7 +190,7 @@ bool isOpenSHMEMAPICall(StringRef functionName) {
   return classifyOpenSHMEMAPI(functionName) != OpenSHMEMAPICategory::Unknown;
 }
 
-OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
+static OpenSHMEMAPICategory classifyCIRRewrite(StringRef functionName) {
   if (const auto *sig = lookupCSignature(functionName)) {
     if (sig->operation == BarrierAllOp::getOperationName())
       return OpenSHMEMAPICategory::Synchronization;
@@ -218,6 +218,16 @@ OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
   }
 
   return OpenSHMEMAPICategory::Unknown;
+}
+
+OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
+  // Recognition also annotates APIs without a CIR conversion pattern.
+  if (functionName == "shmem_calloc" || functionName == "shmem_realloc" ||
+      functionName == "shmem_align")
+    return OpenSHMEMAPICategory::Memory;
+  if (functionName == "shmem_barrier")
+    return OpenSHMEMAPICategory::Synchronization;
+  return classifyCIRRewrite(functionName);
 }
 
 StringRef getOpenSHMEMDialectOpName(StringRef apiFunction) {
@@ -251,7 +261,8 @@ struct ConvertCIRToOpenSHMEMPass
       return signalPassFailure();
 
     auto selected = [](::cir::CallOp call) {
-      if (!call.getCallee() || !isOpenSHMEMAPICall(*call.getCallee()))
+      if (!call.getCallee() ||
+          classifyCIRRewrite(*call.getCallee()) == OpenSHMEMAPICategory::Unknown)
         return false;
       auto func = SymbolTable::lookupNearestSymbolFrom<::cir::FuncOp>(
           call, call.getCalleeAttr());
@@ -291,8 +302,8 @@ struct OpenSHMEMRecognitionPass
 
     module.walk([&](func::CallOp callOp) {
       StringRef callee = callOp.getCallee();
-      if (isOpenSHMEMAPICall(callee)) {
-        OpenSHMEMAPICategory category = classifyOpenSHMEMAPI(callee);
+      OpenSHMEMAPICategory category = classifyOpenSHMEMAPI(callee);
+      if (category != OpenSHMEMAPICategory::Unknown) {
         apiUsageCount[category]++;
 
         // Add attributes to mark OpenSHMEM operations

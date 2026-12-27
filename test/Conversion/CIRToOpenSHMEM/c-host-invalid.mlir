@@ -41,3 +41,16 @@ cir.func @calling_convention() {
   %pe = cir.call @shmem_my_pe() {cconv = "fastcc"} : () -> !cir.int<s, 32>
   cir.return
 }
+// -----
+!s = !cir.int<s, 32>
+!p = !cir.ptr<!s>
+!n = !cir.int<u, 64>
+// expected-error@+1 {{conflicting openshmem.c_abi.team_type}}
+module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64 : i32, team_type = !llvm.ptr}} {
+  cir.func private @shmem_int_max_reduce(!s, !p, !p, !n) -> !s
+  cir.func @conflict(%team: !s, %d: !p, %s: !p, %n: !n) {
+    %rc = cir.call @shmem_int_max_reduce(%team, %d, %s, %n) : (!s, !p, !p, !n) -> !s
+    cir.return
+  }
+}

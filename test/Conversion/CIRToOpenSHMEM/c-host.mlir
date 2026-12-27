@@ -6,13 +6,24 @@
 !p = !cir.ptr<!s>
 !fn = !cir.ptr<!cir.func<() -> !s>>
 
-module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64"} {
+// CHECK: openshmem.c_abi = {size_t_bits = 64 : i32, team_type = i32}
+module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64 : i32}} {
   // CHECK: cir.func private @shmem_my_pe()
   // LLVM: llvm.func @shmem_my_pe() -> i32
   cir.func private @shmem_my_pe() -> !s
   cir.func private @shmem_vendor_put()
+  cir.func private @shmem_barrier()
   cir.func private @pshmem_init()
+  // CHECK: cir.func private @shmem_init() alias(@pshmem_init)
+  // LLVM: llvm.func @shmem_init() attributes {aliasee = @pshmem_init,
   cir.func private @shmem_init() alias(@pshmem_init)
+  // CHECK-LABEL: cir.func @shmem_n_pes() -> !s32i {
+  // CHECK-NEXT: %[[ONE:[0-9]+]] = cir.const #cir.int<1> : !s32i
+  // CHECK-NEXT: cir.return %[[ONE]] : !s32i
+  // LLVM-LABEL: llvm.func @shmem_n_pes() -> i32 {
+  // LLVM-NEXT: %[[ONE:[0-9]+]] = llvm.mlir.constant(1 : i32)
+  // LLVM-NEXT: llvm.return %[[ONE]] : i32
   cir.func @shmem_n_pes() -> !s {
     %one = cir.const #cir.int<1> : !s
     cir.return %one : !s
@@ -24,6 +35,7 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
   // LLVM: llvm.call @shmem_init()
   // LLVM: llvm.call @shmem_n_pes()
   // LLVM: llvm.call @shmem_vendor_put()
+  // LLVM: llvm.call @shmem_barrier()
   // LLVM: %[[FP:[0-9]+]] = llvm.mlir.addressof @shmem_my_pe
   // LLVM: llvm.call %[[FP]]()
   // LLVM: %[[PE:[0-9]+]] = llvm.call @shmem_my_pe()
@@ -34,9 +46,11 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     // CHECK: cir.call @shmem_init()
     // CHECK: cir.call @shmem_n_pes()
     // CHECK: cir.call @shmem_vendor_put()
+    // CHECK: cir.call @shmem_barrier()
     cir.call @shmem_init() : () -> ()
     %n = cir.call @shmem_n_pes() : () -> !s
     cir.call @shmem_vendor_put() : () -> ()
+    cir.call @shmem_barrier() : () -> ()
     // CHECK: %[[FP:[0-9]+]] = cir.get_global @shmem_my_pe
     // CHECK: cir.call %[[FP]]()
     %fp = cir.get_global @shmem_my_pe : !fn
