@@ -82,6 +82,22 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     cir.call @shmem_int_get(%src, %dst, %n, %pe) : (!p, !p, !n, !s) -> ()
     cir.return
   }
+  // CHECK-LABEL: cir.func @disconnected(
+  // CHECK: cir.return
+  // CHECK-NEXT: ^bb
+  // CHECK: openshmem.c_put(
+  // CHECK-NEXT: cir.return
+  // LLVM-LABEL: llvm.func @disconnected(
+  // LLVM: llvm.return
+  // LLVM-NEXT: ^bb
+  // LLVM-NEXT: llvm.call @shmem_int_put(%arg0, %arg1, %arg2, %arg3)
+  // LLVM-NEXT: llvm.return
+  cir.func @disconnected(%d: !p, %s: !p, %n: !n, %pe: !s) {
+    cir.return
+  ^unreachable:
+    cir.call @shmem_int_put(%d, %s, %n, %pe) : (!p, !p, !n, !s) -> ()
+    cir.return
+  }
   // CHECK-LABEL: cir.func @wide(
   // LLVM-LABEL: llvm.func @wide(
   // LLVM: %[[COUNT:[0-9]+]] = llvm.mlir.constant(4294967296 : i64)

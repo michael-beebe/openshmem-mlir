@@ -21,19 +21,6 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     cir.return
   }
 
-  // CHECK-LABEL: cir.func @disconnected(
-  // CHECK: cir.return
-  // CHECK-NEXT: ^bb
-  // CHECK-NOT: cir.call
-  // CHECK: openshmem.c_put(
-  // CHECK-NEXT: cir.return
-  cir.func @disconnected(%d: !p, %s: !p, %n: !n, %pe: !s) {
-    cir.return
-  ^unreachable:
-    cir.call @shmem_int_put(%d, %s, %n, %pe) : (!p, !p, !n, !s) -> ()
-    cir.return
-  }
-
   // CHECK-LABEL: module @inner
   // CHECK-SAME: openshmem.c_abi = {size_t_bits = 32 : i32}
   // CHECK: openshmem.c_get(
