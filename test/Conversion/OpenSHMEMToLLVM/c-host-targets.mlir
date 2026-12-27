@@ -34,6 +34,16 @@ module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout 
     %unused = openshmem.c_max_reduce(%team, %d, %s, %n) {kind = "uint"} : (i32, !llvm.ptr, !llvm.ptr, i64) -> i32
     llvm.return
   }
+  // CHECK-LABEL: llvm.func @disconnected(
+  // CHECK: llvm.return
+  // CHECK: llvm.call @shmem_int_put(%arg0, %arg1, %arg2, %arg3)
+  // CHECK-NEXT: llvm.return
+  llvm.func @disconnected(%d: !llvm.ptr, %s: !llvm.ptr, %n: i64, %pe: i32) {
+    llvm.return
+  ^dead:
+    openshmem.c_put(%d, %s, %n, %pe) {kind = "int"} : (!llvm.ptr, !llvm.ptr, i64, i32) -> ()
+    llvm.return
+  }
 }
 // -----
 module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",

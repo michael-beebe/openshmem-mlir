@@ -33,6 +33,7 @@
 #include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Pass/Pass.h"
@@ -189,8 +190,16 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
     populateCommonPatterns(converter, patterns);
     populateShmemgToLLVMConversionPatterns(patterns, &info);
 
-    if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(patterns)))) {
+    // Dialect conversion visits only blocks reachable from each region entry.
+    // Lower disconnected operations too before removing the module ABI.
+    SmallVector<Operation *> roots{getOperation()};
+    DominanceInfo dominance;
+    getOperation().walk<WalkOrder::PreOrder>([&](Block *block) {
+      if (!block->isEntryBlock() && !dominance.isReachableFromEntry(block))
+        for (Operation &op : *block)
+          roots.push_back(&op);
+    });
+    if (failed(applyPartialConversion(roots, target, std::move(patterns)))) {
       signalPassFailure();
       return;
     }
