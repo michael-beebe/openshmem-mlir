@@ -1,7 +1,26 @@
-// RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm | mlir-opt --reconcile-unrealized-casts | mlir-translate --mlir-to-llvmir | FileCheck %s
+// RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm | mlir-opt --reconcile-unrealized-casts \
+// RUN:   | mlir-translate --mlir-to-llvmir | FileCheck %s --implicit-check-not='call {{.*}}@shmem_'
 
-module attributes {openshmem.c_abi = {size_t_bits = 64 : i32, team_type = !llvm.ptr}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64 : i32, team_type = !llvm.ptr}} {
   llvm.mlir.global external @SHMEM_TEAM_WORLD() : !llvm.ptr
+  llvm.func @shmem_my_pe() -> i32 attributes {sym_visibility = "private"}
+
+  // CHECK-LABEL: define i32 @setup(
+  // CHECK: call void @shmem_init()
+  // CHECK-NEXT: %[[ME:.*]] = call i32 @shmem_my_pe()
+  // CHECK-NEXT: call i32 @shmem_n_pes()
+  // CHECK-NEXT: call void @shmem_barrier_all()
+  // CHECK-NEXT: call void @shmem_finalize()
+  // CHECK-NEXT: ret i32 %[[ME]]
+  llvm.func @setup() -> i32 {
+    openshmem.init
+    %me = openshmem.my_pe : i32
+    %unused = openshmem.n_pes : i32
+    openshmem.barrier_all
+    openshmem.finalize
+    llvm.return %me : i32
+  }
 
   // CHECK-LABEL: define i32 @probe(
   // CHECK-SAME: ptr %[[OUT:[^,]+]], ptr %[[IN:[^,]+]], i64 %[[N:[^)]+]])

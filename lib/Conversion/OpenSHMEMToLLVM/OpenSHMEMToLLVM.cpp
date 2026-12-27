@@ -97,7 +97,10 @@ struct CHostLowering : ConvertOpToLLVMPattern<Op> {
   matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto module = op->template getParentOfType<ModuleOp>();
-    const auto *sig = lookupCSignature(Op::getOperationName(), op.getKind());
+    StringRef kind;
+    if (op->getNumOperands())
+      kind = op->template getAttrOfType<StringAttr>("kind").getValue();
+    const auto *sig = lookupCSignature(Op::getOperationName(), kind);
     if (!sig || !module || SymbolTable::getNearestSymbolTable(op) != module)
       return op.emitOpError("expected a verified host call in module scope");
 
@@ -283,7 +286,10 @@ static void populateCommonPatterns(LLVMTypeConverter &converter,
   patterns.add<MemRefDeallocOpLowering>(converter);
 
   // Populate OpenSHMEM-specific patterns
-  patterns.add<CHostLowering<CPutOp>, CHostLowering<CGetOp>,
+  patterns.add<CHostLowering<InitOp>, CHostLowering<FinalizeOp>,
+               CHostLowering<MyPeOp>, CHostLowering<NPesOp>,
+               CHostLowering<BarrierAllOp>, CHostLowering<CPutOp>,
+               CHostLowering<CGetOp>,
                CHostLowering<CMaxReduceOp>>(converter);
   populateSetupOpsToLLVMConversionPatterns(converter, patterns);
   populateMemoryOpsToLLVMConversionPatterns(converter, patterns);

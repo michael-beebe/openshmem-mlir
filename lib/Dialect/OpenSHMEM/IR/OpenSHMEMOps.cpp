@@ -7,8 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "Device.h"
 #include "mlir/Dialect/OpenSHMEM/IR/CABI.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -24,16 +23,14 @@ static LogicalResult verifyHostCall(Operation *op, StringRef kind, Value count,
                                     Value team = {}) {
   auto func = op->getParentOfType<FunctionOpInterface>();
   if (!func || op->getParentOfType<gpu::LaunchOp>() ||
-      func->getParentOfType<gpu::GPUModuleOp>() || isa<gpu::GPUFuncOp>(func) ||
-      func->hasAttr("openshmem.device") || func->hasAttr("gpu.kernel") ||
-      func->hasAttr("nvvm.kernel") || func->hasAttr("rocdl.kernel"))
+      isDeviceFunction(func) || isa<gpu::GPUFuncOp>(func) ||
+      func->hasAttr("openshmem.device"))
     return op->emitOpError("requires a host function");
-  if (auto llvmFunc = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation())) {
-    auto cc = llvmFunc.getCConv();
-    if (cc == LLVM::CConv::PTX_Kernel || cc == LLVM::CConv::PTX_Device ||
-        cc == LLVM::CConv::AMDGPU_KERNEL)
-      return op->emitOpError("requires a host function");
-  }
+  // Other conventions (including SPIR) are not proof of a supported host
+  // caller, nor do they automatically qualify a function for shmemg.
+  if (auto caller = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation());
+      caller && caller.getCConv() != LLVM::CConv::C)
+    return op->emitOpError("requires a host function with C calling convention");
   if (!lookupCSignature(op->getName().getStringRef(), kind))
     return op->emitOpError("unsupported C kind '") << kind << "'";
   for (NamedAttribute attr : op->getDiscardableAttrs())

@@ -1,9 +1,11 @@
-// RUN: shmem-mlir-opt %s --split-input-file --convert-openshmem-to-llvm | FileCheck %s --implicit-check-not=openshmem. --implicit-check-not=unrealized_conversion_cast
+// RUN: shmem-mlir-opt %s --split-input-file --convert-openshmem-to-llvm | FileCheck %s \
+// RUN:   --implicit-check-not=openshmem. --implicit-check-not=unrealized_conversion_cast --implicit-check-not='llvm.call @shmem_'
 
 // No LLVM operation or type has loaded the LLVM dialect before verification.
-// CHECK: module {
+// CHECK: module attributes {{.*}} {
 // CHECK-NEXT: }
-module attributes {openshmem.c_abi = {size_t_bits = 64}} {}
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64}} {}
 // -----
 module attributes {llvm.target_triple = "i386-unknown-linux-gnu", llvm.data_layout = "e-p:32:32",
                    openshmem.c_abi = {size_t_bits = 32, team_type = i64}} {
@@ -21,7 +23,8 @@ module attributes {llvm.target_triple = "i386-unknown-linux-gnu", llvm.data_layo
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   // CHECK-LABEL: llvm.func @wide(
   // CHECK: %[[N:.*]] = llvm.mlir.constant(4294967297 : i64)
   // CHECK-NEXT: llvm.call @shmem_uint_max_reduce(%arg0, %arg1, %arg2, %[[N]]) : (i32, !llvm.ptr, !llvm.ptr, i64) -> i32
@@ -33,7 +36,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64}} {
   // CHECK-LABEL: llvm.func @reuse(
   // CHECK: %[[F:.*]] = llvm.mlir.addressof @shmem_int_get
   // CHECK: llvm.call @shmem_int_get(%arg0, %arg1, %arg2, %arg3) : (!llvm.ptr {llvm.noundef}, !llvm.ptr, i64, i32) -> ()

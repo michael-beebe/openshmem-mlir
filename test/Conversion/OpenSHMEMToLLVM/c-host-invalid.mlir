@@ -1,6 +1,42 @@
 // RUN: shmem-mlir-opt %s --convert-openshmem-to-llvm --split-input-file --verify-diagnostics
 
-module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
+llvm.func @shmem_my_pe() -> i64
+llvm.func @query() {
+  // expected-error@+2 {{incompatible declaration for @shmem_my_pe}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.my_pe'}}
+  %pe = openshmem.my_pe : i32
+  llvm.return
+}
+// -----
+llvm.func fastcc @shmem_barrier_all()
+llvm.func @barrier() {
+  // expected-error@+2 {{incompatible declaration for @shmem_barrier_all}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.barrier_all'}}
+  openshmem.barrier_all
+  llvm.return
+}
+// -----
+llvm.mlir.global external @shmem_init() : i32
+llvm.func @setup() {
+  // expected-error@+2 {{incompatible declaration for @shmem_init}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.init'}}
+  openshmem.init
+  llvm.return
+}
+// -----
+llvm.func @shmem_finalize() -> i32
+func.func @implicit_setup() {
+  // expected-error@+2 {{incompatible declaration for @shmem_finalize}}
+  // expected-error@+1 {{failed to legalize operation 'openshmem.region'}}
+  openshmem.region {
+    %pe = openshmem.my_pe : i32
+  }
+  return
+}
+// -----
+
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   llvm.func @shmem_uint_max_reduce(i32, !llvm.ptr, !llvm.ptr, i32) -> i32
   llvm.func @prototype(%t: i32, %p: !llvm.ptr, %n: i64) {
     // expected-error@+2 {{incompatible declaration for @shmem_uint_max_reduce}}
@@ -10,7 +46,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   llvm.func @shmem_uint_max_reduce(i32, !llvm.ptr, !llvm.ptr, i64) -> (i32 {llvm.signext})
   llvm.func @result(%t: i32, %p: !llvm.ptr, %n: i64) {
     // expected-error@+2 {{incompatible declaration for @shmem_uint_max_reduce}}
@@ -20,7 +57,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   llvm.mlir.global external @shmem_uint_max_reduce() : i32
   llvm.func @collision(%t: i32, %p: !llvm.ptr, %n: i64) {
     // expected-error@+2 {{incompatible declaration for @shmem_uint_max_reduce}}
@@ -30,7 +68,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64, team_type = i32}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64}} {
   llvm.func @shmem_int_put(!llvm.ptr {llvm.byval = i32}, !llvm.ptr, i64, i32)
   llvm.func @parameter(%p: !llvm.ptr, %n: i64, %pe: i32) {
     // expected-error@+2 {{incompatible declaration for @shmem_int_put}}
@@ -40,7 +79,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64}} {
   llvm.func fastcc @shmem_int_get(!llvm.ptr, !llvm.ptr, i64, i32)
   llvm.func @convention(%p: !llvm.ptr, %n: i64, %pe: i32) {
     // expected-error@+2 {{incompatible declaration for @shmem_int_get}}
@@ -50,7 +90,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64}} {
   llvm.func @shmem_int_put(%d: !llvm.ptr, %s: !llvm.ptr, %n: i64, %pe: i32) { llvm.return }
   llvm.func @definition(%p: !llvm.ptr, %n: i64, %pe: i32) {
     // expected-error@+2 {{incompatible declaration for @shmem_int_put}}
@@ -60,7 +101,8 @@ module attributes {openshmem.c_abi = {size_t_bits = 64}} {
   }
 }
 // -----
-module attributes {openshmem.c_abi = {size_t_bits = 64}} {
+module attributes {llvm.target_triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:64:64",
+                   openshmem.c_abi = {size_t_bits = 64}} {
   llvm.func extern_weak @shmem_int_get(!llvm.ptr, !llvm.ptr, i64, i32)
   llvm.func @weak(%p: !llvm.ptr, %n: i64, %pe: i32) {
     // expected-error@+2 {{incompatible declaration for @shmem_int_get}}
