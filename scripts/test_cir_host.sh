@@ -73,9 +73,10 @@ run() {
   signatures "$dir/native.ll" > "$dir/native.abi"
   signatures "$ir" > "$dir/converted.abi"
   diff -u "$dir/native.abi" "$dir/converted.abi"
-  if [[ $name == offset ]]; then
+  if [[ $name == offset || $name == MaxReduce ]]; then
     "$llvm/bin/opt" -S -passes=mem2reg "$ir" | "$check" "$checks" --check-prefix=IR
-  else
+  fi
+  if [[ $name != offset ]]; then
     scripts/test_two_pe.sh --sos-dir "$sos" --clang "$llvm/bin/clang" "$name" "$dir/9.$base"
   fi
 }

@@ -60,9 +60,18 @@ struct PrepareBridges : PassWrapper<PrepareBridges, OperationPass<ModuleOp>> {
     // as newly recognized calls before converting their CIR users.
     auto cInt = ::cir::IntType::get(&getContext(), 32, true);
     getOperation().walk([&](Operation *op) {
-      if (!isa<MyPeOp, NPesOp>(op))
+      if (isa<CIRBridgeOp>(op)) {
+        op->emitOpError("unexpected input to CIR lowering");
+        return signalPassFailure();
+      }
+      if (!isa<InitOp, FinalizeOp, BarrierAllOp, openshmem::Region, MyPeOp,
+               NPesOp>(op))
         return;
       // Direct lowering can overwrite llvm.target_triple with cir.triple.
+      if (failed(verifyHostPlacement(op)))
+        return signalPassFailure();
+      if (!isa<MyPeOp, NPesOp>(op))
+        return;
       if (failed(verifyCIntTarget(op->getParentOfType<ModuleOp>(), op)))
         return signalPassFailure();
       if (op->getResult(0).getType() != cInt)
@@ -273,12 +282,16 @@ OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
   }
 
   if (type.consume_front("broadcast") || type.consume_front("collect") ||
-      type.consume_front("fcollect"))
+      type.consume_front("fcollect") || type.consume_front("alltoalls") ||
+      type.consume_front("alltoall"))
     return op.empty() && (type == "32" || type == "64" || type == "mem")
                ? Category::Collectives
                : Category::Unknown;
+  bool strided = type.consume_front("i");
   bool put = type.consume_front("put");
   if (!put && !type.consume_front("get"))
+    return Category::Unknown;
+  if (strided && (!op.empty() || type == "mem"))
     return Category::Unknown;
   if (!op.empty() && op != "nbi" &&
       !(put && (op == "signal" || op == "signal_nbi")))

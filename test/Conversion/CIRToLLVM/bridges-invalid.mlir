@@ -1,5 +1,13 @@
 // RUN: shmem-mlir-opt %s --cir-to-llvm --split-input-file --verify-diagnostics
 
+llvm.func @invalid_bridge(%n: i32) -> i32 {
+  // expected-error@+1 {{unexpected input to CIR lowering}}
+  %p = openshmem.cir_bridge %n : i32 to !llvm.ptr
+  // expected-error@+1 {{unexpected input to CIR lowering}}
+  %r = openshmem.cir_bridge %p : !llvm.ptr to i32
+  llvm.return %r : i32
+}
+// -----
 !s = !cir.int<s, 32>
 module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.target_triple = "riscv64-unknown-linux-gnu"} {
   cir.func @legacy() -> !s {

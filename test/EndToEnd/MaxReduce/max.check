@@ -27,3 +27,8 @@ LLVM: %[[U:[0-9]+]] = llvm.call @shmem_uint_max_reduce(
 LLVM: llvm.store %[[U]],
 LLVM: llvm.call @printf(
 LLVM: llvm.call @shmem_finalize()
+
+IR-LABEL: @main(
+IR: %[[SIGNED:[0-9]+]] = call i32 @shmem_int_max_reduce(
+IR: %[[UNSIGNED:[0-9]+]] = call i32 @shmem_uint_max_reduce(
+IR: @printf(ptr {{[^,]+}}, i32 %{{[0-9]+}}, i32 %{{[0-9]+}}, i32 %[[SIGNED]], i32 %{{[0-9]+}}, i32 %[[UNSIGNED]])

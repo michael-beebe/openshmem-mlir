@@ -1,5 +1,14 @@
 // RUN: shmem-mlir-opt %s --convert-cir-to-openshmem --split-input-file --verify-diagnostics
 
+module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.target_triple = "nvptx64-nvidia-cuda"} {
+  cir.func private @shmem_barrier_all()
+  cir.func @barrier_only() {
+    // expected-error@+1 {{requires a host target}}
+    cir.call @shmem_barrier_all() : () -> ()
+    cir.return
+  }
+}
+// -----
 !s = !cir.int<s, 32>
 module attributes {cir.triple = "riscv64-unknown-linux-gnu"} {
   cir.func private @shmem_n_pes() -> !s

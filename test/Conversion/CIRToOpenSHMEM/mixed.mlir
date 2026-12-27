@@ -38,6 +38,8 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
   func.func private @shmem_barrier()
   func.func private @shmem_float_get(!llvm.ptr, !llvm.ptr, i64, i32)
   func.func private @shmem_put32(!llvm.ptr, !llvm.ptr, i64, i32)
+  func.func private @shmem_iput32()
+  func.func private @shmem_ctx_iget64()
   func.func private @shmem_int_atomic_add(!llvm.ptr, i32, i32)
   func.func private @shmem_atomic_and(!llvm.ptr, i32, i32)
   func.func private @shmem_ctx_atomic_and(!llvm.ptr, !llvm.ptr, i32, i32)
@@ -55,6 +57,8 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     func.call @shmem_barrier() : () -> ()
     // CHECK: call @shmem_float_get({{.*}}) {openshmem.api_call = "shmem_float_get", openshmem.category = 2 : i32}
     // CHECK: call @shmem_put32({{.*}}) {openshmem.api_call = "shmem_put32", openshmem.category = 2 : i32}
+    // CHECK: call @shmem_iput32() {openshmem.api_call = "shmem_iput32", openshmem.category = 2 : i32}
+    // CHECK: call @shmem_ctx_iget64() {openshmem.api_call = "shmem_ctx_iget64", openshmem.category = 2 : i32}
     // CHECK: call @shmem_int_atomic_add({{.*}}) {openshmem.api_call = "shmem_int_atomic_add", openshmem.category = 3 : i32}
     // CHECK: call @shmem_atomic_and({{.*}}) {openshmem.api_call = "shmem_atomic_and", openshmem.category = 3 : i32}
     // CHECK: call @shmem_ctx_atomic_and({{.*}}) {openshmem.api_call = "shmem_ctx_atomic_and", openshmem.category = 3 : i32}
@@ -62,6 +66,8 @@ module attributes {cir.triple = "x86_64-pc-linux-gnu", llvm.data_layout = "e-p:6
     // CHECK: call @shmem_vendor_put() : () -> ()
     func.call @shmem_float_get(%d, %s, %n, %pe) : (!llvm.ptr, !llvm.ptr, i64, i32) -> ()
     func.call @shmem_put32(%d, %s, %n, %pe) : (!llvm.ptr, !llvm.ptr, i64, i32) -> ()
+    func.call @shmem_iput32() : () -> ()
+    func.call @shmem_ctx_iget64() : () -> ()
     func.call @shmem_int_atomic_add(%d, %pe, %pe) : (!llvm.ptr, i32, i32) -> ()
     func.call @shmem_atomic_and(%d, %pe, %pe) : (!llvm.ptr, i32, i32) -> ()
     func.call @shmem_ctx_atomic_and(%s, %d, %pe, %pe) : (!llvm.ptr, !llvm.ptr, i32, i32) -> ()

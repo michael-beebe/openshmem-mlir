@@ -114,6 +114,8 @@ LogicalResult checkHostCalls(ModuleOp module) {
     }
     if (!decl.isDeclaration())
       return WalkResult::advance();
+    if (failed(verifyHostPlacement(call)))
+      return WalkResult::interrupt();
     if (!sig->kind.empty()) {
       if (bits != 32 && bits != 64) {
         call.emitOpError() << "expected host target for @" << sig->symbol;
