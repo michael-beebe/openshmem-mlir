@@ -53,8 +53,9 @@ that no pattern implements. The separate `--openshmem-recognition` pass
 walks `func.call`, not `cir.call`; it is not a prerequisite.
 
 **Proposed.** Define one Clang-independent table keyed by exact external
-symbol, with operation, element kind, ordered argument roles, result and
-runtime name. Share it with lowering; keep CIR type inspection in `cir/`.
+symbol, with operation, element kind, ordered argument roles and result.
+Share it with lowering, which reuses the key as the runtime name.
+Keep CIR type inspection in `cir/`.
 Require a unique reverse mapping from operation and kind. Use the same
 lookup for preflight, dynamic legality and pattern dispatch:
 
@@ -74,8 +75,8 @@ lookup for preflight, dynamic legality and pattern dispatch:
    and a note at the declaration when available.
 3. Make validated calls illegal until replaced in place. Leave other CIR
    operations legal. Run partial conversion; on failure signal pass failure
-   **and return** before region formation or cleanup. Check no selected
-   calls remain. A fixture expecting a typed call must also prove it
+   **and return** before cleanup. Check no selected calls remain.
+   A fixture expecting a typed call must also prove it
    existed at stage 1; an unrecognized header alias is not a successful test.
 
 ### Declaration lifetime
@@ -248,20 +249,25 @@ block order, branch conditions, loop iterations and ordering against
 loads, stores, other calls and synchronization. Do not insert completion
 operations or move communication across a barrier.
 
-Both the setup rewriter and module pass contain first-block wrapping
-logic. [Region ODS](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMSetup.td)
-has a single block and no results; its custom verifier checks nonemptiness,
-not escaping SSA uses. Lowering inserts init and finalize around the body.
+**CIR input.** Remove both the setup rewriter's wrapping pattern and the
+module pass's post-conversion wrapper. Both give `openshmem.region` the
+init location and `openshmem.yield` the finalize location. Region lowering
+discards the yield and uses the region location for both calls.
 
-Use one post-conversion wrapping step. Require a single-block function,
-one ordered init/finalize pair, no nested control flow or early exit in
-the interval, and no value defined inside used outside. Captured operands
-must dominate the region. Move the entire interval in order, append one
-`openshmem.yield` and remove both explicit endpoints. Otherwise leave
-explicit operations in place, including in helpers, branches and multi-block
-functions. Never pair endpoints across paths or duplicate them on exits.
-Clarify the ODS description to allow this existing standalone form.
-Verify dominance and terminators after wrapping and after inlining.
+Instead replace each call in place with `openshmem.init` or
+`openshmem.finalize` at its own source location, even in straight-line
+code. Preserve each location through stage 3 and use it on the corresponding
+stage 4 `llvm.call`. Do not move intervening operations, pair endpoints
+across blocks or duplicate them on exits. This preserves SSA uses after
+finalize. The [hello snapshot](../examples/2.hello_shmem.openshmem.mlir)
+shows the old wrapper, not the proposed stage 2 output.
+
+**Handwritten MLIR.** Keep `openshmem.region` and its implicit endpoints.
+Clarify the [ODS description](../include/mlir/Dialect/OpenSHMEM/IR/OpenSHMEMSetup.td)
+to allow standalone ops. Keep the [dialect round-trip](../test/Dialect/openshmemops.mlir)
+expectation, but split the [lowering fixture](../test/Conversion/OpenSHMEMToLLVM/setup-lower.mlir)
+into standalone endpoints and a region without explicit endpoints. Check
+one init/finalize pair per case and no region after lowering.
 
 ## Examples
 
@@ -348,12 +354,13 @@ FileCheck hello.check --check-prefix=REWRITE < 1.hello_shmem.mlir
 
 | Input or control | Required observation |
 | --- | --- |
-| Each C fixture | Stage 1 contains intended direct calls. Stage 2 replaces each exactly once, including both endpoints for a region, with no selected `cir.call` left. `printf` survives. |
+| Each C fixture | Stage 1 contains intended direct calls. Stage 2 replaces each exactly once, with explicit setup ops, no generated region and no selected `cir.call` left. `printf` survives. |
+| [Hello](../test/EndToEnd/HelloWorld/hello_shmem.c) with source locations | Emit CIR with locations and use `--mlir-print-debuginfo` on each driver invocation. Check init and finalize against their original C lines (5 and 14) at stages 1-3 and on exactly one corresponding `llvm.call` each at stage 4. Missing or shared locations fail. |
 | Bypass stage 2 deliberately | Feed unconverted CIR to the stage 2 checks. They must fail even if ordinary lowering could link and run. |
 | Alias, indirect call, `shmem_vendor_put`, address taken alongside a direct call | Untouched uses and declarations survive; only the supported direct call becomes an op. Repeated calls share one declaration. |
 | Wrong prototype or address space, missing kind, incompatible existing symbol | Require diagnostics at recognition, op verification and LLVM lowering respectively; no fallback or duplicate declaration. |
 | Dynamic count, 64-bit count above `UINT32_MAX`, integer and pointer teams | IR-only: preserve widths and SSA values through stage 3 and calls at stage 4. Reject unsupported profiles. Never execute an oversized transfer. |
-| Escaping query result, conditional RMA, multiple blocks | No unsafe region. Verify SSA dominance, conditional execution, call order and status uses. Straight-line hello has exactly one init and finalize after lowering. |
+| Query result used after finalize, conditional RMA, multiple blocks | Verify SSA dominance, conditional execution, call order and status uses without moving endpoints. |
 | Final translation | Stage 3 retains kinds; stage 4 has exact typed calls and no OpenSHMEM ops. Stage 5 has no CIR operations, CIR types or unrealized casts. Translate and verify LLVM IR; compare declarations and calls against ordinary Clang. |
 | Legacy MLIR | Preserve [sized RMA symbols](../test/Conversion/OpenSHMEMToLLVM/rma-symbols.mlir) and existing setup and collective lowering in both builds. |
 
@@ -402,8 +409,8 @@ missing PE, or unavailable runtime is not a successful comparison.
    and demonstrate the bypass failure.
 2. **Define the typed path.** With those signatures, implement the shared
    table, ODS, verifiers and checked LLVM declarations. Prove direct MLIR
-   lowering without ClangIR. In parallel, test standalone setup and safe
-   region formation independently of typed RMA.
+   lowering without ClangIR. In parallel, test explicit CIR endpoints and
+   handwritten region lowering independently of typed RMA.
 3. **Connect CIR.** Replace heuristic legality and cleanup, add typed
    patterns and exercise stage 3 with real pointers, teams and status uses.
    Verify module ABI metadata survives until checked at stage 4, then
