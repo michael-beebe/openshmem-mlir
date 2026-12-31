@@ -24,7 +24,8 @@
 //   * a `cir.func` with a body,
 //   * private (an internal helper, not an externally visible entry point),
 //   * a single straight-line block terminated by `cir.return`,
-//   * small (<= max-ops operations), and
+//   * small (<= max-ops operations, nested ones included),
+//   * not recursive, directly or through other targets, and
 //   * directly containing at least one OpenSHMEM RMA op (get/put/getmem/...).
 // Every call to such a function is replaced by a clone of its body.
 //
@@ -102,16 +103,22 @@ bool isInlineTarget(Operation *funcOp, int64_t maxOps) {
   if (!term || term->getName().getStringRef() != kCirReturn)
     return false;
 
+  // Count, and look for calls, at every depth: a call under a cir.if is still
+  // a call. A return below the top level leaves from the middle of the body,
+  // which splicing the body into the caller cannot express.
   int64_t numOps = 0;
   bool hasRMA = false;
   bool hasCall = false;
-  for (Operation &op : block) {
+  bool earlyReturn = false;
+  block.walk([&](Operation *op) {
+    StringRef name = op->getName().getStringRef();
     ++numOps;
-    if (isOpenSHMEMRMA(&op))
-      hasRMA = true;
-    if (op.getName().getStringRef() == kCirCall)
-      hasCall = true;
-  }
+    hasRMA |= isOpenSHMEMRMA(op);
+    hasCall |= name == kCirCall;
+    earlyReturn |= name == kCirReturn && op != term;
+  });
+  if (earlyReturn)
+    return false;
   // (a) thin communication wrappers (those performing an RMA op).
   if (hasRMA && numOps <= maxOps)
     return true;
@@ -122,6 +129,35 @@ bool isInlineTarget(Operation *funcOp, int64_t maxOps) {
   if (!hasCall && numOps <= 32)
     return true;
   return false;
+}
+
+// Drop every target that can reach itself through calls to other targets
+// (directly, mutually, from inside an if or a loop). Inlining such a function
+// always exposes another call to inline, so the fixpoint would never end. What
+// is left forms an acyclic call graph.
+void dropRecursiveTargets(llvm::DenseMap<StringRef, Operation *> &targets) {
+  llvm::DenseMap<StringRef, llvm::SmallVector<StringRef>> callees;
+  for (auto &[name, func] : targets)
+    func->walk([&, caller = name](Operation *op) {
+      if (op->getName().getStringRef() == kCirCall &&
+          targets.contains(calleeOf(op)))
+        callees[caller].push_back(calleeOf(op));
+    });
+
+  llvm::SmallVector<StringRef> recursive;
+  for (auto &entry : targets) {
+    llvm::DenseSet<StringRef> seen;
+    llvm::SmallVector<StringRef> work(callees.lookup(entry.first));
+    while (!work.empty()) {
+      StringRef callee = work.pop_back_val();
+      if (seen.insert(callee).second)
+        llvm::append_range(work, callees.lookup(callee));
+    }
+    if (seen.contains(entry.first))
+      recursive.push_back(entry.first);
+  }
+  for (StringRef name : recursive)
+    targets.erase(name);
 }
 
 // Replace `callOp` with a clone of `target`'s body. `target` must be a single
@@ -163,6 +199,7 @@ struct InlineCommHelpersPass
       if (isInlineTarget(op, maxOps))
         targets[symName(op)] = op;
     });
+    dropRecursiveTargets(targets);
     if (targets.empty())
       return;
 

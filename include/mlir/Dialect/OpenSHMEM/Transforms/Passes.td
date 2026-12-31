@@ -31,6 +31,11 @@ def RemoteUpdateCombiningPass : Pass<"openshmem-remote-update-combining", "Modul
 
 def MessageAggregationPass : Pass<"openshmem-message-aggregation", "ModuleOp"> {
   let summary = "Aggregate consecutive OpenSHMEM messages";
+  let description = [{
+    Merges consecutive puts (or gets) to one PE whose remote and local ranges
+    are both exactly contiguous, or identical, into one transfer. Messages with
+    a gap between them are left alone.
+  }];
   let constructor = "mlir::openshmem::createMessageAggregationPass()";
   let options = [
     Option<"enablePutAggregation", "enable-put", "bool", "true",
@@ -38,15 +43,24 @@ def MessageAggregationPass : Pass<"openshmem-message-aggregation", "ModuleOp"> {
     Option<"enableGetAggregation", "enable-get", "bool", "false",
            "Enable get aggregation">,
     Option<"minMessageSize", "min-size", "int64_t", "1024",
-           "Minimum message size">,
-    Option<"maxCoalescingDistance", "max-distance", "int64_t", "4096",
-           "Maximum coalescing distance">
+           "Minimum message size">
   ];
   let dependentDialects = ["arith::ArithDialect", "openshmem::OpenSHMEMDialect"];
 }
 
 def SyncMinimizationPass : Pass<"openshmem-sync-minimization", "ModuleOp"> {
   let summary = "Minimize barrier and quiet operations";
+  let description = [{
+    Removes a quiet directly followed by another quiet or by a barrier_all
+    (which includes one). With `aligned-barriers`, also merges adjacent
+    barrier_all operations.
+  }];
+  let options = [
+    Option<"alignedBarriers", "aligned-barriers", "bool", "false",
+           "Programmer assertion: every PE runs the same barrier_all operations "
+           "in the same program order, so one of two adjacent barriers may be "
+           "dropped on all PEs. If it does not hold, the program deadlocks.">
+  ];
   let constructor = "mlir::openshmem::createSyncMinimizationPass()";
   let dependentDialects = ["arith::ArithDialect", "openshmem::OpenSHMEMDialect"];
 }

@@ -21,6 +21,9 @@ namespace {
 
 struct SyncMinimizationPass
     : public impl::SyncMinimizationPassBase<SyncMinimizationPass> {
+  using impl::SyncMinimizationPassBase<
+      SyncMinimizationPass>::SyncMinimizationPassBase;
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     bool changed = false;
@@ -35,7 +38,11 @@ struct SyncMinimizationPass
             changed = true;
             prevKept = nullptr;
           }
-          if (prevKept && isa<openshmem::BarrierAllOp>(prevKept)) {
+          // Not a local decision: a PE elsewhere may match the two barriers
+          // with two of its own at different program points, and would then
+          // wait forever for the one dropped here.
+          if (alignedBarriers && prevKept &&
+              isa<openshmem::BarrierAllOp>(prevKept)) {
             op.erase();
             changed = true;
             continue;

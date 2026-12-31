@@ -499,24 +499,20 @@ bool sameCommunicationKey(const MessageCandidate &a,
          a.elementBytes == b.elementBytes;
 }
 
+// `next` repeats `prev`, or starts exactly where it ends on both sides. A gap
+// is never bridged: the merged transfer would overwrite the bytes in between,
+// which the program did not ask to transfer.
 bool contiguousOrDuplicate(const MessageCandidate &prev,
-                           const MessageCandidate &next, int64_t maxGap) {
-  int64_t prevRemoteEnd = prev.remoteAddr.byteOffset + prev.sizeBytes;
-  int64_t prevLocalEnd = prev.localAddr.byteOffset + prev.sizeBytes;
-  int64_t remoteGap = next.remoteAddr.byteOffset - prevRemoteEnd;
-  int64_t localGap = next.localAddr.byteOffset - prevLocalEnd;
-
-  bool duplicate = prev.remoteAddr.byteOffset == next.remoteAddr.byteOffset &&
-                   prev.localAddr.byteOffset == next.localAddr.byteOffset &&
-                   prev.sizeBytes == next.sizeBytes;
-  if (duplicate)
+                           const MessageCandidate &next) {
+  if (prev.remoteAddr.byteOffset == next.remoteAddr.byteOffset &&
+      prev.localAddr.byteOffset == next.localAddr.byteOffset &&
+      prev.sizeBytes == next.sizeBytes)
     return true;
 
-  if (remoteGap != localGap)
-    return false;
-  if (remoteGap < 0)
-    return false;
-  return remoteGap <= maxGap;
+  return next.remoteAddr.byteOffset ==
+             prev.remoteAddr.byteOffset + prev.sizeBytes &&
+         next.localAddr.byteOffset ==
+             prev.localAddr.byteOffset + prev.sizeBytes;
 }
 
 Value createIndexConstant(OpBuilder &builder, Location loc, int64_t value) {
@@ -524,8 +520,7 @@ Value createIndexConstant(OpBuilder &builder, Location loc, int64_t value) {
 }
 
 bool tryAggregateRun(ArrayRef<MessageCandidate> run, OpBuilder &builder,
-                     bool enablePut, bool enableGet, int64_t minMessageSize,
-                     int64_t maxGap) {
+                     bool enablePut, bool enableGet, int64_t minMessageSize) {
   if (run.size() < 2)
     return false;
   const MessageCandidate &first = run.front();
@@ -540,7 +535,7 @@ bool tryAggregateRun(ArrayRef<MessageCandidate> run, OpBuilder &builder,
   for (size_t i = 1; i < run.size(); ++i) {
     if (!sameCommunicationKey(first, run[i]))
       return false;
-    if (!contiguousOrDuplicate(run[i - 1], run[i], maxGap))
+    if (!contiguousOrDuplicate(run[i - 1], run[i]))
       return false;
   }
 
@@ -636,7 +631,7 @@ bool tryAggregateRun(ArrayRef<MessageCandidate> run, OpBuilder &builder,
 }
 
 bool aggregateMessagesInBlock(Block &block, bool enablePut, bool enableGet,
-                              int64_t minMessageSize, int64_t maxGap) {
+                              int64_t minMessageSize) {
   bool changed = false;
   auto *parentOp = block.getParentOp();
   if (!parentOp)
@@ -667,8 +662,7 @@ bool aggregateMessagesInBlock(Block &block, bool enablePut, bool enableGet,
       run.push_back(*nextCand);
     }
 
-    if (tryAggregateRun(run, builder, enablePut, enableGet, minMessageSize,
-                        maxGap)) {
+    if (tryAggregateRun(run, builder, enablePut, enableGet, minMessageSize)) {
       changed = true;
       it = block.begin();
       continue;
@@ -690,8 +684,7 @@ struct MessageAggregationPass
       localChanged = false;
       module.walk([&](Block *block) {
         if (aggregateMessagesInBlock(*block, enablePutAggregation,
-                                     enableGetAggregation, minMessageSize,
-                                     maxCoalescingDistance))
+                                     enableGetAggregation, minMessageSize))
           localChanged = true;
       });
       changed = changed || localChanged;

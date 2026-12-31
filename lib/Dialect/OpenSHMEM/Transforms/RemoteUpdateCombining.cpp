@@ -12,6 +12,7 @@
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
@@ -110,11 +111,6 @@ bool sameOrBucketTarget(const OrBucket &bucket, Value dest, Value pe, Value ctx,
          bucket.valueType == valueType;
 }
 
-bool isSyncBoundary(Operation *op) {
-  return isa<openshmem::BarrierAllOp, openshmem::BarrierOp, openshmem::QuietOp>(
-      op);
-}
-
 Value createTypedIntegerConstant(OpBuilder &builder, Location loc, Type type,
                                  int64_t value) {
   if (auto intTy = dyn_cast<IntegerType>(type))
@@ -173,120 +169,82 @@ std::optional<UpdateKey> getUpdateKey(Operation *op) {
   return std::nullopt;
 }
 
+// Works on runs of updates with nothing but side-effect-free ops in between.
+// Any other op ends the run: a fence or synchronization orders the updates, and
+// a call, load, store or other communication may observe them.
+//
+// Within a run:
+//   * constant ORs into one target combine into the first. ORs commute, so ORs
+//     into other targets may sit in between, aliasing or not.
+//   * a set is dropped if it repeats the set just before it. Any other update
+//   in
+//     between may have changed the target (two different SSA pointers or PEs
+//     can name the same word), so it makes the earlier set stale.
 struct RemoteUpdateCombiningPass
     : public impl::RemoteUpdateCombiningPassBase<RemoteUpdateCombiningPass> {
   void runOnOperation() override {
-    ModuleOp module = getOperation();
-    bool changed = false;
-
-    module.walk([&](Block *block) {
-      llvm::SmallVector<UpdateKey, 32> seenKeys;
+    getOperation().walk([&](Block *block) {
+      std::optional<UpdateKey> lastSet;
       llvm::SmallVector<OrBucket, 16> orBuckets;
 
       auto flushBuckets = [&]() {
         for (OrBucket &bucket : orBuckets) {
-          auto original = getUpdateKey(bucket.firstOp);
-          if (!original || original->constantValue == bucket.combinedValue)
+          if (getUpdateKey(bucket.firstOp)->constantValue ==
+              bucket.combinedValue)
             continue;
-
           OpBuilder builder(bucket.firstOp);
-          Value newConst = createTypedIntegerConstant(
+          Value combined = createTypedIntegerConstant(
               builder, bucket.firstOp->getLoc(), bucket.valueType,
               bucket.combinedValue);
-          bucket.firstOp->setOperand(/*value=*/1, newConst);
-          changed = true;
+          // By accessor: the value is operand 1 of atomic_or but operand 2 of
+          // ctx_atomic_or.
+          if (auto atomicOr = dyn_cast<openshmem::AtomicOrOp>(bucket.firstOp))
+            atomicOr.getValueMutable().assign(combined);
+          else
+            cast<openshmem::CtxAtomicOrOp>(bucket.firstOp)
+                .getValueMutable()
+                .assign(combined);
         }
         orBuckets.clear();
       };
 
       for (Operation &op : llvm::make_early_inc_range(*block)) {
-        if (isSyncBoundary(&op)) {
+        if (isMemoryEffectFree(&op))
+          continue;
+
+        std::optional<UpdateKey> key = getUpdateKey(&op);
+        if (!key) {
           flushBuckets();
-          seenKeys.clear();
+          lastSet.reset();
           continue;
         }
 
-        if (auto atomicOr = dyn_cast<openshmem::AtomicOrOp>(op)) {
-          std::optional<int64_t> cst =
-              getKnownIntegerConstant(atomicOr.getValue());
-          if (!cst) {
-            flushBuckets();
-            continue;
-          }
-
-          bool merged = false;
-          for (OrBucket &bucket : orBuckets) {
-            if (!sameOrBucketTarget(bucket, atomicOr.getDest(),
-                                    atomicOr.getPe(), Value(),
-                                    atomicOr.getValue().getType()))
-              continue;
-            bucket.combinedValue |= *cst;
+        if (key->kind == IdempotentKind::AtomicSet) {
+          flushBuckets();
+          if (lastSet && sameKey(*lastSet, *key))
             op.erase();
-            changed = true;
-            merged = true;
-            break;
-          }
-          if (merged)
-            continue;
-
-          orBuckets.push_back(OrBucket{atomicOr.getDest(), atomicOr.getPe(),
-                                       Value(), atomicOr.getValue().getType(),
-                                       *cst, &op});
+          else
+            lastSet = key;
           continue;
         }
 
-        if (auto atomicOr = dyn_cast<openshmem::CtxAtomicOrOp>(op)) {
-          std::optional<int64_t> cst =
-              getKnownIntegerConstant(atomicOr.getValue());
-          if (!cst) {
-            flushBuckets();
-            continue;
-          }
-
-          bool merged = false;
-          for (OrBucket &bucket : orBuckets) {
-            if (!sameOrBucketTarget(bucket, atomicOr.getDest(),
-                                    atomicOr.getPe(), atomicOr.getCtx(),
-                                    atomicOr.getValue().getType()))
-              continue;
-            bucket.combinedValue |= *cst;
-            op.erase();
-            changed = true;
-            merged = true;
-            break;
-          }
-          if (merged)
-            continue;
-
-          orBuckets.push_back(
-              OrBucket{atomicOr.getDest(), atomicOr.getPe(), atomicOr.getCtx(),
-                       atomicOr.getValue().getType(), *cst, &op});
-          continue;
-        }
-
-        auto key = getUpdateKey(&op);
-        if (!key)
-          continue;
-
-        bool duplicate = false;
-        for (const UpdateKey &seen : seenKeys) {
-          if (sameKey(seen, *key)) {
-            duplicate = true;
-            break;
-          }
-        }
-        if (duplicate) {
+        lastSet.reset();
+        auto *bucket = llvm::find_if(orBuckets, [&](const OrBucket &b) {
+          return sameOrBucketTarget(b, key->dest, key->pe, key->ctx,
+                                    key->valueType);
+        });
+        if (bucket != orBuckets.end()) {
+          bucket->combinedValue |= key->constantValue;
           op.erase();
-          changed = true;
         } else {
-          seenKeys.push_back(*key);
+          orBuckets.push_back(OrBucket{key->dest, key->pe, key->ctx,
+                                       key->valueType, key->constantValue,
+                                       &op});
         }
       }
 
       flushBuckets();
     });
-
-    (void)changed;
   }
 };
 
