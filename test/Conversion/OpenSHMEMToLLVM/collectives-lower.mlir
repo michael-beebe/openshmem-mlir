@@ -46,7 +46,7 @@ module {
       %dest = openshmem.malloc(%size) : index -> memref<i32, #openshmem.symmetric_memory>
       %nelems = arith.constant 32 : index
       
-      // CHECK: llvm.call @shmem_sum_reduce(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64) -> i32
+      // CHECK: llvm.call @shmem_int_sum_reduce(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64) -> i32
       %ret = openshmem.sumreduce(%team, %dest, %src, %nelems) : !openshmem.team, memref<i32, #openshmem.symmetric_memory>, memref<i32, #openshmem.symmetric_memory>, index -> i32
       
       openshmem.free(%src) : memref<i32, #openshmem.symmetric_memory>

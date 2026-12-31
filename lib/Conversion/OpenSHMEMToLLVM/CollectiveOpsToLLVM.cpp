@@ -22,10 +22,14 @@ using namespace mlir::openshmem;
 
 namespace {
 
-// Helper function to get OpenSHMEM type suffix from MLIR type
+// The TYPENAME part of a typed collective for an MLIR element type. Unsigned
+// integers must keep their own name, or max and min would compare them as
+// signed. Signless integers are the C signed types.
 static std::string getOpenSHMEMTypeSuffix(Type type) {
+  if (type.isUnsignedInteger())
+    return getBitwiseTypeName(type);
   if (type.isInteger(8))
-    return "uchar"; // or "char" depending on signedness
+    return "schar";
   if (type.isInteger(16))
     return "short";
   if (type.isInteger(32))
@@ -38,6 +42,8 @@ static std::string getOpenSHMEMTypeSuffix(Type type) {
     return "double";
   if (type.isBF16() || type.isF16())
     return "float"; // Promote to float
+  if (mlir::isa<Float80Type>(type))
+    return "longdouble";
 
   // Default to using the memory-based version for unsupported types
   return "";
@@ -519,15 +525,19 @@ struct AndReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_and_reduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_ulong_and_reduce, … (OpenSHMEM
+    // defines bitwise reductions only for unsigned and fixed-width types)
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getBitwiseTypeName(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_and_reduce"
+                               : "shmem_" + typeSuffix + "_and_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_and_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();
@@ -557,15 +567,19 @@ struct OrReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_orreduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_ulong_or_reduce, … (OpenSHMEM
+    // defines bitwise reductions only for unsigned and fixed-width types)
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getBitwiseTypeName(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_or_reduce"
+                               : "shmem_" + typeSuffix + "_or_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_or_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();
@@ -595,15 +609,19 @@ struct XorReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_xor_reduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_ulong_xor_reduce, … (OpenSHMEM
+    // defines bitwise reductions only for unsigned and fixed-width types)
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getBitwiseTypeName(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_xor_reduce"
+                               : "shmem_" + typeSuffix + "_xor_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_xor_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();
@@ -633,15 +651,18 @@ struct MaxReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_max_reduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_long_max_reduce, shmem_double_max_reduce, …
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_max_reduce"
+                               : "shmem_" + typeSuffix + "_max_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_max_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();
@@ -671,15 +692,18 @@ struct MinReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_min_reduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_long_min_reduce, shmem_double_min_reduce, …
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_min_reduce"
+                               : "shmem_" + typeSuffix + "_min_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_min_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();
@@ -709,15 +733,18 @@ struct SumReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_sum_reduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_long_sum_reduce, shmem_int_sum_reduce, …
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_sum_reduce"
+                               : "shmem_" + typeSuffix + "_sum_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_sum_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();
@@ -747,15 +774,18 @@ struct ProdReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // int shmem_prod_reduce(shmem_team_t team, void *dest, const void *source,
-    // size_t nreduce);
+    // Derive typed name: shmem_long_prod_reduce, shmem_int_prod_reduce, …
+    auto destType = cast<MemRefType>(op.getDest().getType());
+    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string funcName = typeSuffix.empty()
+                               ? "shmem_prod_reduce"
+                               : "shmem_" + typeSuffix + "_prod_reduce";
+
     auto funcType = LLVM::LLVMFunctionType::get(
         rewriter.getI32Type(), {ptrType, ptrType, ptrType, sizeType});
-    LLVM::LLVMFuncOp funcDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "shmem_prod_reduce", funcType);
+    LLVM::LLVMFuncOp funcDecl =
+        getOrDefineFunction(moduleOp, loc, rewriter, funcName, funcType);
 
-    // dest and source are already pointers (memref with symmetric memory space
-    // converts to pointer)
     Value destPtr = adaptor.getDest();
     Value sourcePtr = adaptor.getSource();
     Value nreduce = adaptor.getNreduce();

@@ -53,6 +53,11 @@ Type getSymmetricMemRefElementType(Value symmetricMemRef);
 // OpenSHMEM function naming utilities
 //===----------------------------------------------------------------------===//
 
+/// The unsigned OpenSHMEM TYPENAME (uchar, ushort, uint, ulong) of an integer
+/// type, or "" for any other type. Bitwise operations are defined for these and
+/// not for the plain signed types.
+std::string getBitwiseTypeName(Type type);
+
 /// Utility to generate typed function names based on element type.
 /// Maps MLIR types to OpenSHMEM type names (e.g., "put" + f32 ->
 /// "shmem_float_put"). For unsupported types, falls back to generic name.
