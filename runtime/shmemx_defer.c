@@ -15,7 +15,9 @@
  * calling PE are applied at once.
  *
  * Records name the target by its word offset from the slot area (the symmetric heap layout is
- * identical on every PE). With SXD_COMPACT (default) a record is one 8-byte word when it can be:
+ * identical on every PE). A symmetric GLOBAL is named by its offset from a global of this file
+ * instead, because the distance between the heap and the executable can differ between PEs (ASLR);
+ * see sxd_off. With SXD_COMPACT (default) a record is one 8-byte word when it can be:
  * an OR of a single bit (sent as the bit index) or an operand that fits in 32 signed bits, with
  * the offset in 28 signed bits; otherwise two words (offset + op, then the 64-bit operand).
  * With SXD_COMPACT=0 every record is two words (16 bytes).
@@ -24,6 +26,10 @@
  * update measurably slows update-heavy loops). Built as an ordinary object they are plain
  * functions. */
 #define SXD_ENTRY __attribute__((always_inline)) void
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* dladdr */
+#endif
+#include <dlfcn.h>
 #include <shmem.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -88,9 +94,42 @@ static inline void sxd_apply(int64_t *t, uint64_t v, unsigned op) {
 #ifndef SXD_PF
 #define SXD_PF 16        /* apply-side prefetch distance in records (0 = off) */
 #endif
+/* Target encoding. Heap targets: word offset from the slot area. Globals: word offset from
+ * sxd_image, plus SXD_IMG so the receiver can tell them apart (such an offset never fits a compact
+ * record, so it always travels in the full form). When the heap and the executable are equally far
+ * apart on every PE (sxd_uniform), one offset serves for both. [sxd_hlo, sxd_hhi) is the range
+ * already known to be heap; the heap is contiguous, so it only ever grows. */
+#define SXD_IMG ((int64_t) 1 << 57)
+static int64_t sxd_image;
+static int sxd_uniform;
+static char *sxd_hlo, *sxd_hhi;
+
+static __attribute__((noinline)) int64_t sxd_off_slow(void *t) {
+  Dl_info a, b;
+  if (dladdr(t, &a) && a.dli_fbase) {
+    if (!dladdr(&sxd_image, &b) || a.dli_fbase != b.dli_fbase) {
+      static const char m[] = "shmemx_defer: update target is a global of another shared object\n";
+      (void) !write(2, m, sizeof m - 1);
+      shmem_global_exit(1);
+    }
+    return (((char *) t - (char *) &sxd_image) >> 3) + SXD_IMG;
+  }
+  if ((char *) t < sxd_hlo) sxd_hlo = t;
+  if ((char *) t + 8 > sxd_hhi) sxd_hhi = (char *) t + 8;
+  return ((char *) t - (char *) sxd_slot) >> 3;
+}
+static inline __attribute__((always_inline)) int64_t sxd_off(void *t) {
+  if (sxd_uniform || ((char *) t >= sxd_hlo && (char *) t < sxd_hhi)) return ((char *) t - (char *) sxd_slot) >> 3;
+  return sxd_off_slow(t);
+}
+static inline int64_t *sxd_addr(int64_t *base, int64_t off) {
+  return off >= SXD_IMG / 2 ? &sxd_image + (off - SXD_IMG) : base + off;
+}
+
 /* Derived pair records. A pair site k says: "update B's target index is update A's target index
- * shifted right by shift_k", with A and B in symmetric arrays baseA_k / baseB_k (registered as
- * offsets from the slot area, identical on every PE). One record per edge then carries both:
+ * shifted right by shift_k", with A and B in symmetric arrays baseA_k / baseB_k. The bases are the
+ * SENDER's: PEs may register different ones (A + shmem_my_pe()), so each round the sender
+ * publishes its site table to every owner it wrote to, and the owner decodes with that. One record per edge then carries both:
  *   word 0: bit0=1, op bits 1-3 = 7 (PAIR), bit 4 = short form, bit 5 site, bits 6-11 bit index of
  *           B's value (B is an OR of a single bit), then
  *     long form  (16 B): bits 12-63 A's index;           word 1 = A's operand
@@ -104,14 +143,19 @@ static inline void sxd_apply(int64_t *t, uint64_t v, unsigned op) {
 #ifndef SXD_PAIR8
 #define SXD_PAIR8 1
 #endif
-static int64_t sxd_pa[SXD_MAXPAIR], sxd_pb[SXD_MAXPAIR];   /* base offsets (words) from slot area */
-static int sxd_ps[SXD_MAXPAIR]; static unsigned sxd_pop[SXD_MAXPAIR];
+enum { SXD_SA, SXD_SB, SXD_SSHIFT, SXD_SOP, SXD_SWORDS };   /* one site: base A, base B, shift, op of A */
+#define SXD_SITES (SXD_MAXPAIR * SXD_SWORDS)
+static int64_t sxd_site[SXD_SITES];   /* mine, as I registered them */
+static int sxd_nsite;
+static int64_t *sxd_rsite;            /* symmetric: row j is PE j's table for this round */
+static int64_t **sxd_lsite;           /* direct path: my row in each reachable owner's sxd_rsite */
 #define SXD_ISPAIR(w) (((w) & 1) && (((w) >> 1) & 7) == SXD_PAIR)
 #define SXD_LEN(w) (SXD_ISPAIR(w) ? (((w) & 16) ? 1 : 2) : (((w) & 1) ? 1 : 2))
 #define SXD_PIDX(w) (((w) & 16) ? (((w) >> 12) & (((uint64_t) 1 << 28) - 1)) : ((w) >> 12))
-static inline int64_t *sxd_target(int64_t *base, uint64_t w) {
-  if (SXD_ISPAIR(w)) return base + sxd_pa[(w >> 5) & 1] + (int64_t) SXD_PIDX(w);
-  return base + ((w & 1) ? ((int64_t) w >> 36) : ((int64_t) w >> 4));
+/* `site` is the site table of the PE that sent record w. */
+static inline int64_t *sxd_target(int64_t *base, const int64_t *site, uint64_t w) {
+  if (SXD_ISPAIR(w)) return sxd_addr(base, site[((w >> 5) & 1) * SXD_SWORDS + SXD_SA] + (int64_t) SXD_PIDX(w));
+  return (w & 1) ? base + ((int64_t) w >> 36) : sxd_addr(base, (int64_t) w >> 4);
 }
 
 /* Sender-side suppression of dominated duplicates (SXD_DEDUP = log2 entries, 0 = off). Within one
@@ -155,21 +199,36 @@ void shmemx_defer_begin(void) {
   sxd_unf = shmem_malloc(2 * sizeof(long)); sxd_gunf = sxd_unf + 1;
   sxd_pwrk = shmem_malloc(SHMEM_REDUCE_MIN_WRKDATA_SIZE * sizeof(long));
   sxd_psync = shmem_malloc(SHMEM_REDUCE_SYNC_SIZE * sizeof(long));
-  if (!sxd_slot || !sxd_slotn || !sxd_unf || !sxd_pwrk || !sxd_psync) {
-    if (sxd_me == 0) { static const char m[] = "shmemx_defer: symmetric allocation failed\n"; (void) !write(2, m, sizeof m - 1); }
+  sxd_rsite = shmem_calloc((size_t) sxd_np * SXD_SITES, sizeof(int64_t));
+  sxd_used = calloc(sxd_np, sizeof(long));
+  sxd_cur = calloc(sxd_np, sizeof(*sxd_cur));
+  sxd_lptr = calloc(sxd_np, sizeof(*sxd_lptr)); sxd_lcnt = calloc(sxd_np, sizeof(*sxd_lcnt));
+  sxd_lsite = calloc(sxd_np, sizeof(*sxd_lsite));
+  sxd_lpv = calloc(sxd_np, sizeof(int64_t)); sxd_lpvok = calloc(sxd_np, 1);
+  if (!sxd_slot || !sxd_slotn || !sxd_unf || !sxd_pwrk || !sxd_psync || !sxd_rsite || !sxd_used ||
+      !sxd_cur || !sxd_lptr || !sxd_lcnt || !sxd_lsite || !sxd_lpv || !sxd_lpvok) {
+    static const char m[] = "shmemx_defer: allocation failed\n"; (void) !write(2, m, sizeof m - 1);
     shmem_global_exit(1);
   }
   for (int i = 0; i < SHMEM_REDUCE_SYNC_SIZE; ++i) sxd_psync[i] = SHMEM_SYNC_VALUE;
   memset(sxd_slotn, 0, sxd_np * sizeof(long));
-  sxd_used = calloc(sxd_np, sizeof(long));
-  sxd_cur = calloc(sxd_np, sizeof(*sxd_cur));
-  sxd_lptr = calloc(sxd_np, sizeof(*sxd_lptr)); sxd_lcnt = calloc(sxd_np, sizeof(*sxd_lcnt));
-  sxd_lpv = calloc(sxd_np, sizeof(int64_t)); sxd_lpvok = calloc(sxd_np, 1);
+  sxd_hlo = (char *) sxd_slot; sxd_hhi = (char *) (sxd_slot + (size_t) sxd_np * SXD_SLOT);
+  /* Is the executable equally far from the heap on every PE? (max(x) == -max(-x)) */
+  long dist = (long) ((char *) &sxd_image - (char *) sxd_slot);
+  shmem_barrier_all();
+  *sxd_unf = dist;
+  shmem_long_max_to_all(sxd_gunf, sxd_unf, 1, 0, 0, sxd_np, sxd_pwrk, sxd_psync);
+  long dmax = *sxd_gunf;
+  shmem_barrier_all();
+  *sxd_unf = -dist;
+  shmem_long_max_to_all(sxd_gunf, sxd_unf, 1, 0, 0, sxd_np, sxd_pwrk, sxd_psync);
+  sxd_uniform = dmax == -*sxd_gunf;
   for (int d = 0; SXD_DIRECT && d < sxd_np; ++d) {
     if (d == sxd_me) continue;
     uint64_t *lp = shmem_ptr(&sxd_slot[(size_t) sxd_me * SXD_SLOT], d);
     long *lc = shmem_ptr(&sxd_slotn[sxd_me], d);
-    if (lp && lc) { sxd_lptr[d] = lp; sxd_lcnt[d] = lc; }
+    int64_t *ls = shmem_ptr(&sxd_rsite[(size_t) sxd_me * SXD_SITES], d);
+    if (lp && lc && ls) { sxd_lptr[d] = lp; sxd_lcnt[d] = lc; sxd_lsite[d] = ls; }
   }
 #if SXD_DEDUP
   sxd_dd = calloc((size_t) 1 << SXD_DEDUP, sizeof(sxd_dd_t));
@@ -204,10 +263,15 @@ static long sxd_round(long unf) {
 #endif
   for (int j = 0; j < sxd_np; ++j) {
     int d = (sxd_me + 1 + j) % sxd_np;
-    if (sxd_lptr[d]) { if (sxd_used[d]) *sxd_lcnt[d] = sxd_used[d]; continue; }
+    if (sxd_lptr[d]) {
+      if (sxd_used[d]) *sxd_lcnt[d] = sxd_used[d];
+      if (sxd_used[d] && sxd_nsite) memcpy(sxd_lsite[d], sxd_site, sizeof sxd_site);
+      continue;
+    }
     c = sxd_cur[d];
     if (c && c->n) { if (sxd_used[d] + c->n <= SXD_SLOT) sxd_put(d, c); else unf = 1; }
     if (sxd_used[d]) shmem_long_p(&sxd_slotn[sxd_me], sxd_used[d], d);
+    if (sxd_used[d] && sxd_nsite) shmem_putmem(&sxd_rsite[(size_t) sxd_me * SXD_SITES], sxd_site, sizeof sxd_site, d);
   }
   SXD_LAP(0);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* direct-path stores before the collective */
@@ -219,6 +283,7 @@ static long sxd_round(long unf) {
   int64_t *base = (int64_t *) sxd_slot;
   for (int j = 0; j < sxd_np; ++j) {
     const uint64_t *s = &sxd_slot[(size_t) j * SXD_SLOT];
+    const int64_t *site = &sxd_rsite[(size_t) j * SXD_SITES];
     long n = sxd_slotn[j], p = 0;
 #ifdef SXD_PROF
     sxd_wrecv += n;
@@ -227,19 +292,19 @@ static long sxd_round(long unf) {
     /* The updates commute, so their order is free: prefetch the target SXD_PF records ahead
      * (the targets are random words of large arrays, so the apply is otherwise DRAM-latency
      * bound). p walks the same variable-length record stream ahead of k. */
-    for (int d = 0; d < SXD_PF && p < n; ++d) { __builtin_prefetch(sxd_target(base, s[p]), 1); p += SXD_LEN(s[p]); }
+    for (int d = 0; d < SXD_PF && p < n; ++d) { __builtin_prefetch(sxd_target(base, site, s[p]), 1); p += SXD_LEN(s[p]); }
     for (long k = 0; k < n; ) {
-      if (SXD_PF && p < n) { __builtin_prefetch(sxd_target(base, s[p]), 1); p += SXD_LEN(s[p]); }
+      if (SXD_PF && p < n) { __builtin_prefetch(sxd_target(base, site, s[p]), 1); p += SXD_LEN(s[p]); }
       uint64_t w = s[k];
       if (SXD_ISPAIR(w)) {
-        int ps = (w >> 5) & 1; uint64_t ia = SXD_PIDX(w);
+        const int64_t *ps = &site[((w >> 5) & 1) * SXD_SWORDS]; int64_t ia = (int64_t) SXD_PIDX(w);
         if (w & 16) { pv += (int64_t) w >> 40; k += 1; } else { pv = (int64_t) s[k + 1]; k += 2; }
-        sxd_apply(base + sxd_pa[ps] + ia, (uint64_t) pv, sxd_pop[ps]);
-        base[sxd_pb[ps] + (ia >> sxd_ps[ps])] |= (uint64_t) 1 << ((w >> 6) & 63);
+        sxd_apply(sxd_addr(base, ps[SXD_SA] + ia), (uint64_t) pv, (unsigned) ps[SXD_SOP]);
+        *(uint64_t *) sxd_addr(base, ps[SXD_SB] + (ia >> ps[SXD_SSHIFT])) |= (uint64_t) 1 << ((w >> 6) & 63);
         continue;
       }
       if (w & 1) { sxd_apply(base + ((int64_t) w >> 36), (uint64_t) (int64_t) (int32_t) (w >> 4), (w >> 1) & 7); k += 1; }
-      else { sxd_apply(base + ((int64_t) w >> 4), s[k + 1], (w >> 1) & 7); k += 2; }
+      else { sxd_apply(sxd_addr(base, (int64_t) w >> 4), s[k + 1], (w >> 1) & 7); k += 2; }
     }
     sxd_slotn[j] = 0;
   }
@@ -263,7 +328,7 @@ void shmemx_defer_flush(void) {
 
 static inline __attribute__((always_inline)) void sxd_push(void *target, uint64_t v, int pe, unsigned op) {
   if (pe == sxd_me) { sxd_apply((int64_t *) target, v, op); return; }
-  int64_t offw = ((char *) target - (char *) sxd_slot) >> 3;
+  int64_t offw = sxd_off(target);
   if (sxd_lptr[pe]) {   /* direct path: same encoding, written into the owner's slot */
     if (sxd_used[pe] + 2 > SXD_SLOT) sxd_round(1);
     uint64_t *w = sxd_lptr[pe]; long n = sxd_used[pe];
@@ -302,7 +367,7 @@ SXD_ENTRY shmemx_defer_add_i64(long *t, long v, int pe) { sxd_push(t, (uint64_t)
 /* Fused pair: two updates to the same owner from one iteration, one append (a fusing pass
  * would emit this when it proves both PE operands equal). Encodes each as in sxd_push. */
 static inline __attribute__((always_inline)) uint64_t sxd_enc1(void *target, uint64_t v, unsigned op, int *ok) {
-  int64_t offw = ((char *) target - (char *) sxd_slot) >> 3;
+  int64_t offw = sxd_off(target);
   int fits = offw >= -((int64_t) 1 << 27) && offw < ((int64_t) 1 << 27);
   if (fits && op == SXD_OR && v && !(v & (v - 1)))
     return ((uint64_t) offw << 36) | ((uint64_t) __builtin_ctzll(v) << 4) | (SXD_ORBIT << 1) | 1;
@@ -326,23 +391,28 @@ SXD_ENTRY shmemx_defer_pair_min_or(long *t1, long v1, unsigned long *t2, unsigne
 
 /* Pair site registration: A = op on baseA[i], B = OR of a single bit on baseB[i >> shift]. */
 void shmemx_defer_pair_site(int k, void *baseA, void *baseB, int shift, int opA) {
-  sxd_pa[k] = ((char *) baseA - (char *) sxd_slot) >> 3;
-  sxd_pb[k] = ((char *) baseB - (char *) sxd_slot) >> 3;
-  sxd_ps[k] = shift; sxd_pop[k] = (unsigned) opA;
+  int64_t *s = &sxd_site[k * SXD_SWORDS];
+  s[SXD_SA] = sxd_off(baseA); s[SXD_SB] = sxd_off(baseB); s[SXD_SSHIFT] = shift; s[SXD_SOP] = opA;
+  if (k >= sxd_nsite) sxd_nsite = k + 1;
 }
 /* One iteration's two updates to the same owner: A (*tA op= vA) and B (*tB |= vB), where
- * tB == baseB + ((tA - baseA) >> shift). Falls back to two records if vB is not a single bit. */
+ * tB == baseB + ((tA - baseA) >> shift). Falls back to two records if vB is not a single bit, or if
+ * the owner could not derive exactly tA and tB from the record. */
 static inline __attribute__((always_inline)) void sxd_pair(int k, void *tA, uint64_t vA, void *tB, uint64_t vB, int pe) {
-  if (pe == sxd_me) { sxd_apply((int64_t *) tA, vA, sxd_pop[k]); *(uint64_t *) tB |= vB; return; }
-  if (!vB || (vB & (vB - 1))) { sxd_push(tA, vA, pe, sxd_pop[k]); sxd_push(tB, vB, pe, SXD_OR); return; }
-  uint64_t ia = (uint64_t) (((int64_t *) tA) - ((int64_t *) sxd_slot + sxd_pa[k]));
+  const int64_t *site = &sxd_site[k * SXD_SWORDS]; const unsigned opA = (unsigned) site[SXD_SOP];
+  if (pe == sxd_me) { sxd_apply((int64_t *) tA, vA, opA); *(uint64_t *) tB |= vB; return; }
+  uint64_t ia = (uint64_t) (sxd_off(tA) - site[SXD_SA]);   /* huge if tA is below baseA */
+  if (!vB || (vB & (vB - 1)) || ia >= (uint64_t) 1 << 52 ||
+      sxd_off(tB) != site[SXD_SB] + (int64_t) (ia >> site[SXD_SSHIFT])) {
+    sxd_push(tA, vA, pe, opA); sxd_push(tB, vB, pe, SXD_OR); return;
+  }
 #if SXD_DEDUP
-  if (sxd_pop[k] <= SXD_MAX && ia < ((uint64_t) 1 << 32)) {
+  if (opA <= SXD_MAX && ia < ((uint64_t) 1 << 32)) {
     uint64_t key = ((uint64_t) pe << 33) | ((uint64_t) k << 32) | ia;   /* injective */
     uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> (64 - SXD_DEDUP);
     sxd_dd_t *e = &sxd_dd[h];
     if (e->key == key && e->epoch == sxd_epoch &&
-        (sxd_pop[k] == SXD_MIN ? e->val <= (int64_t) vA : e->val >= (int64_t) vA)) return;
+        (opA == SXD_MIN ? e->val <= (int64_t) vA : e->val >= (int64_t) vA)) return;
     e->key = key; e->epoch = sxd_epoch; e->val = (int64_t) vA;
   }
 #endif
