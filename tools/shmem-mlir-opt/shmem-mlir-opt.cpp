@@ -1,6 +1,7 @@
 #include "mlir/Conversion/OpenSHMEMToLLVM/OpenSHMEMToLLVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/OpenSHMEM/IR/OpenSHMEM.h"
+#include "mlir/Dialect/OpenSHMEM/Transforms/Passes.h"
 #include "mlir/InitAllDialects.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -44,6 +45,9 @@ int main(int argc, char **argv) {
 
   // Register OpenSHMEM to LLVM conversion interface
   mlir::openshmem::registerConvertOpenSHMEMToLLVMInterface(registry);
+
+  // Register the OpenSHMEM dialect transformation passes
+  mlir::openshmem::registerOpenSHMEMPasses();
 
 #ifdef ENABLE_CLANGIR
   // Register OpenSHMEM CIR passes (only when building with ClangIR incubator)

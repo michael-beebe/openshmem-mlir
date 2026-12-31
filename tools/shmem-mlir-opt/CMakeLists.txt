@@ -45,6 +45,7 @@ mlir_target_link_libraries(shmem-mlir-opt
   PRIVATE
     MLIROpenSHMEMToLLVM
     MLIROpenSHMEMDialect
+    MLIROpenSHMEMTransforms
 )
 
 # Only link CIR libraries when ClangIR is available
