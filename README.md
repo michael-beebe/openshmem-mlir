@@ -160,14 +160,26 @@ before `--cir-flatten-cfg`.
 | Pass | What it does |
 | --- | --- |
 | `--openshmem-inline-comm-helpers` | Inlines small wrapper functions around OpenSHMEM RMA calls (ClangIR has no inliner interface), exposing the ops to the loop passes. |
-| `--openshmem-scalar-to-bulk` | Message aggregation for regular, affine access: per-element get/put in a counted loop becomes bulk transfers, strip-mined per PE for block-distributed (`n / L`, `n % L`) data. Options: `prove-independence` (proves read/write disjointness of rolling-buffer arrays), `assume-independent` (programmer assertion), `nonblocking-gather` (split-phase `get_nbi` + one `quiet`), `stack-bracket` (default on). |
-| `--openshmem-inspector-executor` | Irregular, data-dependent gather `A[B[i]]`. Default *Bulk* mirrors each PE's block; `pack=true` issues one non-blocking get per request; `bucket=true collective=true` does destination-bucketed request/reply aggregation through `runtime/shmemx_ie.c`. |
-| `--openshmem-defer-updates` | Non-fetching commutative remote updates (min/max/or/and/xor/add) inside an epoch closed by `quiet` + `barrier_all` are buffered per owner PE and applied at the epoch's closing sync (`runtime/shmemx_defer.c`). Requires the `aligned-epochs=true` assertion. |
+| `--openshmem-scalar-to-bulk` | Message aggregation for regular, affine access: per-element get/put in a counted loop becomes bulk transfers, strip-mined per PE for block-distributed (`n / L`, `n % L`) data. Options: `prove-independence` (proves read/write disjointness of rolling-buffer arrays), `assume-independent` and `assume-noalias` (programmer assertions), `nonblocking-gather` (split-phase `get_nbi` + one `quiet`), `stack-bracket` (default on). |
+| `--openshmem-inspector-executor` | Irregular, data-dependent gather `A[B[i]]`. Default *Bulk* mirrors each PE's block when the table's extent is known (a global array or constant-size allocation) and, checked at run time, the mirror fits in `max-mirror-bytes` (default 1 MiB); otherwise the loop is left alone or packed. `pack=true` issues one non-blocking get per request; `bucket=true collective=true` does destination-bucketed request/reply aggregation through `runtime/shmemx_ie.c`. |
+| `--openshmem-defer-updates` | Non-fetching commutative remote updates (min/max/or/and/xor/add) inside an epoch closed by `quiet` + `barrier_all` are buffered per owner PE and applied at the epoch's closing sync (`runtime/shmemx_defer.c`). Requires the `aligned-epochs=true` assertion. `elide-aligned-barriers=true` also drops redundant barriers. |
 | `--openshmem-npes-constant=num-pes=N` | Replaces `openshmem.n_pes` with a compile-time constant. |
-| `--openshmem-fuse-atomics`, `--openshmem-message-aggregation`, `--openshmem-remote-update-combining`, `--openshmem-sync-minimization` | Dialect-level transforms on `openshmem` ops (fuse compatible atomics, merge adjacent contiguous puts/gets, combine redundant remote updates, remove redundant quiet/barrier). |
+| `--openshmem-fuse-atomics`, `--openshmem-message-aggregation`, `--openshmem-remote-update-combining`, `--openshmem-sync-minimization` | Dialect-level transforms on `openshmem` ops (fuse compatible atomics, merge adjacent puts/gets that are exactly contiguous on both sides, combine redundant remote updates, remove redundant quiets; barriers only with `aligned-barriers=true`). |
 
 All passes are conservative: a loop or epoch they cannot prove legal is left
-unchanged. Set `OPENSHMEM_STB_DEBUG=1` to print why the loop passes decline a
+unchanged. Some facts cannot be proved from one PE's code, so they are off by
+default and have to be asserted:
+
+- `assume-noalias=true` (`scalar-to-bulk`, `inspector-executor`,
+  `defer-updates`): pointers not derived from one another address different
+  objects. ClangIR drops `restrict`, so without this option loops over pointer
+  parameters are mostly declined. Distinct globals, stack arrays and allocations
+  need no assertion.
+- `aligned-epochs=true`, `collective=true`: every PE runs the epoch or loop.
+- `aligned-barriers=true`, `elide-aligned-barriers=true`: every PE runs the same
+  sequence of barriers, so all of them drop the same one.
+
+A module that calls both `shmem_*` and `nvshmem_*` routines is rejected. Set `OPENSHMEM_STB_DEBUG=1` to print why the loop passes decline a
 loop. The two runtime files in `runtime/` are compiled with the OpenSHMEM
 compiler wrapper (or to LLVM bitcode) and linked with the transformed program
 when the bucketed inspector-executor or defer-updates passes fire.
@@ -181,6 +193,21 @@ when the bucketed inspector-executor or defer-updates passes fire.
 Runs the dialect-level tests in `test/Dialect` and the C-source tests in
 `test/Transforms` (ClangIR -> `--convert-cir-to-openshmem` -> pass ->
 FileCheck), including negative tests that each pass must decline.
+
+### Multi-PE Tests
+
+These need `oshcc` and `oshrun` on `PATH`. `NPES` (default `1 2 4`) and
+`TEST_TIMEOUT` (seconds; a mismatched collective hangs) can be overridden.
+
+```bash
+./scripts/test_runtime.sh        # test/Runtime: the runtime/ files, no compiler needed
+./scripts/test_differential.sh   # test/Differential: C kernels with and without each pass
+```
+
+The differential tests compare all local and symmetric data on every PE,
+including untouched elements, with a build that does not use this compiler.
+Their pipeline needs a ClangIR whose `--cir-to-llvm` accepts
+`builtin.unrealized_conversion_cast`; ClangIR `main` marks it illegal.
 
 ---
 
