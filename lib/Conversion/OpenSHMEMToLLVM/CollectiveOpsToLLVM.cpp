@@ -22,10 +22,14 @@ using namespace mlir::openshmem;
 
 namespace {
 
-// Helper function to get OpenSHMEM type suffix from MLIR type
+// The TYPENAME part of a typed collective for an MLIR element type. Unsigned
+// integers must keep their own name, or max and min would compare them as
+// signed. Signless integers are the C signed types.
 static std::string getOpenSHMEMTypeSuffix(Type type) {
+  if (type.isUnsignedInteger())
+    return getBitwiseTypeName(type);
   if (type.isInteger(8))
-    return "uchar"; // or "char" depending on signedness
+    return "schar";
   if (type.isInteger(16))
     return "short";
   if (type.isInteger(32))
@@ -521,9 +525,10 @@ struct AndReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // Derive typed name: shmem_long_and_reduce, shmem_int_and_reduce, …
+    // Derive typed name: shmem_ulong_and_reduce, … (OpenSHMEM
+    // defines bitwise reductions only for unsigned and fixed-width types)
     auto destType = cast<MemRefType>(op.getDest().getType());
-    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string typeSuffix = getBitwiseTypeName(destType.getElementType());
     std::string funcName = typeSuffix.empty()
                                ? "shmem_and_reduce"
                                : "shmem_" + typeSuffix + "_and_reduce";
@@ -562,9 +567,10 @@ struct OrReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // Derive typed name: shmem_long_or_reduce, shmem_int_or_reduce, …
+    // Derive typed name: shmem_ulong_or_reduce, … (OpenSHMEM
+    // defines bitwise reductions only for unsigned and fixed-width types)
     auto destType = cast<MemRefType>(op.getDest().getType());
-    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string typeSuffix = getBitwiseTypeName(destType.getElementType());
     std::string funcName = typeSuffix.empty()
                                ? "shmem_or_reduce"
                                : "shmem_" + typeSuffix + "_or_reduce";
@@ -603,9 +609,10 @@ struct XorReduceOpLowering
     Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     Type sizeType = getTypeConverter()->getIndexType();
 
-    // Derive typed name: shmem_long_xor_reduce, shmem_int_xor_reduce, …
+    // Derive typed name: shmem_ulong_xor_reduce, … (OpenSHMEM
+    // defines bitwise reductions only for unsigned and fixed-width types)
     auto destType = cast<MemRefType>(op.getDest().getType());
-    std::string typeSuffix = getOpenSHMEMTypeSuffix(destType.getElementType());
+    std::string typeSuffix = getBitwiseTypeName(destType.getElementType());
     std::string funcName = typeSuffix.empty()
                                ? "shmem_xor_reduce"
                                : "shmem_" + typeSuffix + "_xor_reduce";

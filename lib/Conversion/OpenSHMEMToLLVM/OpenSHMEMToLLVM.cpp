@@ -95,34 +95,6 @@ struct ConvertOpenSHMEMToLLVMPass : public OperationPass<ModuleOp> {
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))
       return signalPassFailure();
-
-    // Runtime spelling. The recognizer records "nvshmem_" on the module when
-    // the source used the NVSHMEM API; every runtime symbol the lowering just
-    // declared as shmem_<x> is renamed to <prefix><x> (nvshmem_float_p,
-    // nvshmem_put32, nvshmem_barrier_all, ...) together with its call sites.
-    auto prefix =
-        getOperation()->getAttrOfType<StringAttr>("openshmem.runtime_prefix");
-    if (!prefix || prefix.getValue() == "shmem_")
-      return;
-    ModuleOp module = getOperation();
-    SmallVector<LLVM::LLVMFuncOp> toRename;
-    module.walk([&](LLVM::LLVMFuncOp f) {
-      if (f.getName().starts_with("shmem_"))
-        toRename.push_back(f);
-    });
-    for (LLVM::LLVMFuncOp f : toRename) {
-      std::string newName =
-          (prefix.getValue() + f.getName().drop_front(6)).str();
-      auto newAttr = StringAttr::get(&getContext(), newName);
-      if (failed(SymbolTable::replaceAllSymbolUses(f, newAttr, module))) {
-        f.emitError("failed to rename runtime symbol to ") << newName;
-        return signalPassFailure();
-      }
-      if (module.lookupSymbol(newName))
-        f.erase(); // a declaration under the new name already exists
-      else
-        SymbolTable::setSymbolName(f, newAttr);
-    }
   }
 };
 

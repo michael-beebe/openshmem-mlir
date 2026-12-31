@@ -26,6 +26,18 @@ LLVM::LLVMFuncOp getOrDefineFunction(ModuleOp &moduleOp, const Location loc,
                                      ConversionPatternRewriter &rewriter,
                                      StringRef name,
                                      LLVM::LLVMFunctionType type) {
+  // Runtime spelling. The recognizer records "nvshmem_" on the module when the
+  // source used the NVSHMEM API; shmem_<x> is then called as nvshmem_<x>. Doing
+  // it here, where the lowering names a runtime function, leaves every function
+  // the module itself declares or defines alone.
+  std::string prefixed;
+  if (auto prefix =
+          moduleOp->getAttrOfType<StringAttr>("openshmem.runtime_prefix");
+      prefix && name.starts_with("shmem_")) {
+    prefixed = (prefix.getValue() + name.drop_front(6)).str();
+    name = prefixed;
+  }
+
   LLVM::LLVMFuncOp funcOp;
   if (!(funcOp = moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(name))) {
     ConversionPatternRewriter::InsertionGuard guard(rewriter);
@@ -67,8 +79,28 @@ Type getSymmetricMemRefElementType(Value symmetricMemRef) {
 // OpenSHMEM function naming utilities
 //===----------------------------------------------------------------------===//
 
+std::string getBitwiseTypeName(Type type) {
+  if (type.isInteger(8))
+    return "uchar";
+  if (type.isInteger(16))
+    return "ushort";
+  if (type.isInteger(32))
+    return "uint";
+  if (type.isInteger(64))
+    return "ulong";
+  return "";
+}
+
 std::string getTypedFunctionName(StringRef baseName, Type elementType) {
   std::string funcName = "shmem_";
+
+  // Bitwise atomics exist only for unsigned and fixed-width types: there is no
+  // shmem_int_atomic_or.
+  if (baseName.contains("atomic_") &&
+      (baseName.contains("_and") || baseName.contains("_or") ||
+       baseName.contains("_xor")))
+    if (std::string t = getBitwiseTypeName(elementType); !t.empty())
+      return funcName + t + "_" + baseName.str();
 
   // Map MLIR types to OpenSHMEM type names (not sizes!)
   // These must match the actual function names in the OpenSHMEM library

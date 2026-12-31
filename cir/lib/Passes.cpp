@@ -169,8 +169,10 @@ bool isOpenSHMEMAPICall(StringRef functionName) {
     return true;
 
   // Single-word value-returning get: shmem_g / shmem_TYPE_g (e.g. bale's
-  // shmem_longlong_g). Lowered by ConvertGPattern to get-into-temp + load.
-  if (functionName.starts_with("shmem_") && functionName.ends_with("_g"))
+  // shmem_longlong_g). Lowered by ConvertGPattern to get-into-temp + load. Not
+  // shmem_ctx_TYPE_g: no pattern handles it, so it stays a library call.
+  if (functionName.starts_with("shmem_") && functionName.ends_with("_g") &&
+      !functionName.contains("_ctx_"))
     return true;
 
   // Check for sized variants (e.g., shmem_put32, shmem_get64)
@@ -204,7 +206,8 @@ OpenSHMEMAPICategory classifyOpenSHMEMAPI(StringRef functionName) {
       return OpenSHMEMAPICategory::RMA;
     if (baseName.contains("_get"))
       return OpenSHMEMAPICategory::RMA;
-    if (baseName.ends_with("_g")) // single-word value-returning get
+    if (baseName.ends_with("_g") &&
+        !baseName.contains("_ctx_")) // single-word value-returning get
       return OpenSHMEMAPICategory::RMA;
     if (baseName.contains("_atomic"))
       return OpenSHMEMAPICategory::Atomics;
@@ -255,31 +258,41 @@ struct ConvertCIRToOpenSHMEMPass
     // the module so convert-openshmem-to-llvm emits nvshmem_<x> again. Names
     // the recognizer does not know (nvshmemx_*, nvshmem_ptr, ...) are left
     // untouched, exactly like any other foreign call.
+    //
+    // The prefix is per module, so a module that also uses the shmem_ spelling
+    // of the API cannot be lowered: its host calls would silently become device
+    // calls. Reject it.
     {
       SmallVector<::cir::FuncOp> toRename;
+      ::cir::FuncOp hostFunc;
+      auto recognized = [&](StringRef n) {
+        return isOpenSHMEMAPICall(n) || (scalarOps && isScalarRMACall(n));
+      };
       module.walk([&](::cir::FuncOp f) {
         StringRef n = f.getSymName();
-        if (!n.starts_with("nvshmem_"))
-          return;
-        StringRef shmemName = n.drop_front(2); // "nvshmem_x" -> "shmem_x"
-        if (isOpenSHMEMAPICall(shmemName) ||
-            (scalarOps && isScalarRMACall(shmemName)))
+        if (n.starts_with("nvshmem_") &&
+            recognized(n.drop_front(2))) // "nvshmem_x" -> "shmem_x"
           toRename.push_back(f);
+        else if (recognized(n) && !hostFunc)
+          hostFunc = f;
       });
-      bool renamed = false;
+      if (!toRename.empty() && hostFunc) {
+        hostFunc.emitError("module uses both OpenSHMEM (")
+            << hostFunc.getSymName() << ") and NVSHMEM ("
+            << toRename.front().getSymName()
+            << "); compile them as separate modules";
+        return signalPassFailure();
+      }
       for (::cir::FuncOp f : toRename) {
         std::string shmemName = f.getSymName().drop_front(2).str();
-        if (module.lookupSymbol(shmemName))
-          continue; // both spellings present: leave the nvshmem_ one alone
         auto newName = StringAttr::get(context, shmemName);
         if (failed(SymbolTable::replaceAllSymbolUses(f, newName, module))) {
           f.emitError("failed to rename NVSHMEM symbol ") << f.getSymName();
           return signalPassFailure();
         }
         SymbolTable::setSymbolName(f, newName);
-        renamed = true;
       }
-      if (renamed)
+      if (!toRename.empty())
         module->setAttr("openshmem.runtime_prefix",
                         StringAttr::get(context, "nvshmem_"));
     }

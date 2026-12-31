@@ -14,12 +14,16 @@ using namespace mlir::openshmem;
 // Shared helpers for collective patterns
 // ---------------------------------------------------------------------------
 
-// Extract the MLIR element type from a CIR pointer operand.
+// Extract the MLIR element type from a CIR pointer operand. Unsigned stays
+// unsigned (ui32), since min, max and the runtime symbol depend on it; signed
+// integers are signless (i32), as in the rest of the pipeline.
 static Type getCollectiveElementType(Value ptrVal, MLIRContext *ctx) {
   if (auto cirPtr = mlir::dyn_cast<::cir::PointerType>(ptrVal.getType())) {
     Type pointee = cirPtr.getPointee();
     if (auto intTy = mlir::dyn_cast<::cir::IntType>(pointee))
-      return IntegerType::get(ctx, intTy.getWidth());
+      return IntegerType::get(ctx, intTy.getWidth(),
+                              intTy.isSigned() ? IntegerType::Signless
+                                               : IntegerType::Unsigned);
     if (pointee.isF32() || pointee.isF64())
       return pointee;
     if (mlir::isa<::cir::LongDoubleType>(pointee))

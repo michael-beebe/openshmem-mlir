@@ -28,5 +28,4 @@ add_mlir_conversion_library(MLIROpenSHMEMToLLVM
   MLIROpenSHMEMDialect
   MLIRPass
   MLIRTransforms
-  MLIRCIR
 ) 
