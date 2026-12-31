@@ -94,7 +94,8 @@ def ScalarToBulk : Pass<"openshmem-scalar-to-bulk", "mlir::ModuleOp"> {
     loops containing synchronization or early exits are declined, and an array
     that is both read and written in the loop is aggregated only when the
     accesses are proven independent (`prove-independence`) or the programmer
-    asserts it (`assume-independent`).
+    asserts it (`assume-independent`). Two arrays count as different only if
+    they are traced to different objects, or with `assume-noalias`.
   }];
   let constructor = "mlir::openshmem::cir::createScalarToBulkPass()";
   let dependentDialects = ["openshmem::OpenSHMEMDialect"];
@@ -123,7 +124,13 @@ def ScalarToBulk : Pass<"openshmem-scalar-to-bulk", "mlir::ModuleOp"> {
            "array (same idx, same M) with (c1-c2) mod M != 0, the rows never "
            "coincide, so gather-before/scatter-after is sound WITHOUT the "
            "assertion. This is a sound, automatic legality check for the "
-           "wavefront rolling-buffer pattern (SSCA1's score/gap matrices).">
+           "wavefront rolling-buffer pattern (SSCA1's score/gap matrices).">,
+    Option<"assumeNoAlias", "assume-noalias", "bool", "false",
+           "Programmer assertion: pointers not derived from one another address "
+           "different objects, as if every pointer were `restrict` (ClangIR does "
+           "not carry the C qualifier). Without it, accesses through two "
+           "unrelated pointers conflict unless they are traced to different "
+           "local arrays, globals or allocations.">
   ];
 }
 
@@ -143,6 +150,12 @@ def InspectorExecutor : Pass<"openshmem-inspector-executor", "mlir::ModuleOp"> {
     in-loop per-element get into a local load `mirror[g]` (the executor). This
     replaces `N` latency-bound single-element remote gets with `n_pes` bulk block
     transfers.
+
+    Bulk reads whole blocks, not just the elements the index names, so it needs
+    a table whose extent is visible (a global array or a constant-size
+    shmem_malloc) and never reads past it; any other table is gathered with Pack
+    instead. The mirror is used only when it fits in `max-mirror-bytes`; the
+    original loop is kept for the other case, and for an empty loop.
 
     Legality (sound, bit-identical): the remote table must be READ-ONLY in the
     loop (no put/atomic to it) and there must be NO synchronization inside the
@@ -176,7 +189,17 @@ def InspectorExecutor : Pass<"openshmem-inspector-executor", "mlir::ModuleOp"> {
            "loop together, the same number of times (an SPMD region), so the "
            "inserted collective exchange is matched on all PEs. The compiler "
            "cannot prove this; like assume-independent, it is the programmer's "
-           "responsibility.">
+           "responsibility. The table address may differ between PEs: the "
+           "exchange checks, and falls back to one get per request.">,
+    Option<"maxMirrorBytes", "max-mirror-bytes", "int64_t", "1048576",
+           "Largest local mirror (n_pes * L elements, on the stack) the Bulk "
+           "method may allocate; the check is made at run time.">,
+    Option<"assumeNoAlias", "assume-noalias", "bool", "false",
+           "Programmer assertion: pointers not derived from one another address "
+           "different objects, as if every pointer were `restrict` (ClangIR does "
+           "not carry the C qualifier). Without it, accesses through two "
+           "unrelated pointers conflict unless they are traced to different "
+           "local arrays, globals or allocations.">
   ];
 }
 
@@ -202,8 +225,9 @@ def DeferUpdates : Pass<"openshmem-defer-updates", "mlir::ModuleOp"> {
         than the updates), so nothing observes the targets remotely before the
         closing sync;
       * no load, store, or pointer-passing call in the epoch touches a target's
-        base object (distinct base pointers are assumed not to alias, as in the
-        other aggregation passes), so the local PE cannot observe the delay;
+        base object, or any pointer not proven to address another object
+        (`assume-noalias` asserts it, as in the other aggregation passes), so
+        the local PE cannot observe the delay;
       * no return / goto / break / continue leaves the epoch, so every PE that
         reaches the closing barrier has run begin() and reaches flush().
     The inserted flush is collective. That every PE reaches this epoch's
@@ -229,9 +253,19 @@ def DeferUpdates : Pass<"openshmem-defer-updates", "mlir::ModuleOp"> {
            "as one record; the owner derives the second target from the first.">,
     Option<"elideSync", "elide-sync", "bool", "true",
            "Drop the epoch's closing quiet + barrier_all (the inserted flush "
-           "already ends with a quiet and a barrier on every PE), and any "
-           "barrier_all reached from an earlier barrier_all through stack-only "
-           "code (nothing another PE can observe).">
+           "already ends with a quiet and a barrier on every PE).">,
+    Option<"elideAlignedBarriers", "elide-aligned-barriers", "bool", "false",
+           "Programmer assertion, for the whole module and not only the deferred "
+           "epochs: every PE runs the same barrier_all operations in the same "
+           "program order. Then also drop any barrier_all reached from an "
+           "earlier one through stack-only code (nothing another PE can "
+           "observe). If it does not hold, the program deadlocks.">,
+    Option<"assumeNoAlias", "assume-noalias", "bool", "false",
+           "Programmer assertion: pointers not derived from one another address "
+           "different objects, as if every pointer were `restrict` (ClangIR does "
+           "not carry the C qualifier). Without it, accesses through two "
+           "unrelated pointers conflict unless they are traced to different "
+           "local arrays, globals or allocations.">
   ];
 }
 

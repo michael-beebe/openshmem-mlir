@@ -1,4 +1,4 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-inspector-executor=pack=true --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-inspector-executor=pack=true assume-noalias=true' --allow-unregistered-dialect | FileCheck %s
 
 /* Inspector-executor, Pack method, soundness: the loop body has a side effect
  * besides the gathered value's use -- an accumulator. Cloning the whole body as

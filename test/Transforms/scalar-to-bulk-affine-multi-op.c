@@ -1,8 +1,8 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-scalar-to-bulk --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-scalar-to-bulk=assume-noalias=true --allow-unregistered-dialect | FileCheck %s
 
 /* Generalization test: multiple ops per loop, affine indices (constant offset
  * and negative stride), and a PUT (scatter) alongside GETs — all to DISTINCT
- * arrays, so the default (safe) legality permits coalescing every one.
+ * arrays (assume-noalias), so every one may be coalesced.
  *
  * Expected after --openshmem-scalar-to-bulk:
  *   - ina[i-1]      gathered (offset -1)        -> bulk get  before loop
@@ -24,7 +24,19 @@ void run_affine_multi_op(short *restrict outbuf, short *restrict ina, short *res
   }
 }
 
+/* The put's source scalar `s` is also stored to outbuf[i] afterwards. It must
+ * keep its value: the buffer gets a copy at the put, and outbuf still reads `s`.
+ */
+
 /* CHECK-LABEL: cir.func {{.*}}@run_affine_multi_op
  *   Three aggregation buffers (two gathered gets + one scattered put).
- * CHECK-COUNT-3: cir.alloca {{.*}}"shmem_agg_buf"
+ * CHECK-COUNT-2: cir.alloca {{.*}}"shmem_agg_buf"
+ * CHECK: %[[BUF:.*]] = cir.alloca {{.*}}"shmem_agg_buf"
+ * CHECK: %[[S:.*]] = cir.alloca !s16i, !cir.ptr<!s16i>, ["s", init]
+ * CHECK: cir.store {{.*}}, %[[S]] : !s16i
+ * CHECK: %[[COPY:.*]] = cir.load %[[S]]
+ * CHECK: %[[ELEM:.*]] = cir.ptr_stride %[[BUF]]
+ * CHECK-NEXT: cir.store %[[COPY]], %[[ELEM]]
+ * CHECK-NEXT: %[[V:.*]] = cir.load align(2) %[[S]]
+ * CHECK: cir.store align(2) %[[V]]
  */

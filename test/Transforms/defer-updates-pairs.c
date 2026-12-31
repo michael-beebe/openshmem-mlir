@@ -1,4 +1,4 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-defer-updates=aligned-epochs=true --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-defer-updates=aligned-epochs=true assume-noalias=true' --allow-unregistered-dialect | FileCheck %s
 
 /* Derived pair fusion in --openshmem-defer-updates. Two updates of one
  * iteration to the same PE, the second an OR into baseB[i >> s] where i is the

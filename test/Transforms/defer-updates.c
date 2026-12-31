@@ -1,4 +1,5 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-defer-updates=aligned-epochs=true updates=shmem_long_min=min_i64,shmem_ulong_bor=or_u64,shmem_long_max=max_i64' --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-defer-updates=aligned-epochs=true assume-noalias=true updates=shmem_long_min=min_i64,shmem_ulong_bor=or_u64,shmem_long_max=max_i64' --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-defer-updates=aligned-epochs=true updates=shmem_long_min=min_i64,shmem_ulong_bor=or_u64,shmem_long_max=max_i64' --allow-unregistered-dialect | FileCheck %s --check-prefix=ALIAS
 
 /* --openshmem-defer-updates on Graph500-BFS-shaped epochs: per-edge
  * non-fetching commutative updates (shmem_long_min / shmem_ulong_bor, the
@@ -150,4 +151,9 @@ void p2(long *best, const long *col, long n, int np) {
  * CHECK:       cir.call @shmemx_defer_flush()
  * CHECK-NOT:   openshmem.barrier_all
  * CHECK:       cir.return
+ */
+
+/* Without assume-noalias, `col` or `val` might be the update target: no epoch
+ * above may be deferred.
+ * ALIAS-NOT: shmemx_defer
  */

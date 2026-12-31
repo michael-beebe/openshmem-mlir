@@ -1,7 +1,8 @@
 #!/bin/bash
 #
-# Run the pass tests: the dialect-level tests in test/Dialect (*.mlir) and the
-# C-source transformation tests in test/Transforms (*.c).
+# Run the pass tests: the dialect-level tests in test/Dialect (*.mlir), the
+# C-source transformation tests in test/Transforms (*.c), and the conversion
+# tests that check API recognition and runtime symbol names.
 #
 # Each test has lit-style `// RUN:` lines and FileCheck `CHECK` lines. A
 # Transforms test compiles its C source with ClangIR, runs
@@ -56,7 +57,9 @@ fi
 
 if [[ ${#TESTS[@]} -eq 0 ]]; then
   mapfile -t TESTS < <(ls "${PROJECT_ROOT}"/test/Dialect/*.mlir \
-                          "${PROJECT_ROOT}"/test/Transforms/*.c)
+                          "${PROJECT_ROOT}"/test/Transforms/*.c \
+                          "${PROJECT_ROOT}"/test/Conversion/CIRToOpenSHMEM/*.c \
+                          "${PROJECT_ROOT}"/test/Conversion/OpenSHMEMToLLVM/{runtime-prefix,typenames-lower}.mlir)
 fi
 
 TMPDIR_T="$(mktemp -d)"

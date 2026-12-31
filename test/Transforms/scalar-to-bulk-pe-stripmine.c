@@ -1,4 +1,4 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-scalar-to-bulk --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-scalar-to-bulk=assume-noalias=true --allow-unregistered-dialect | FileCheck %s
 
 /* scalar-to-bulk: PE strip-mining (PE target is itself a function of the index).
  *

@@ -1,6 +1,9 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-defer-updates=aligned-epochs=true --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-defer-updates=aligned-epochs=true elide-aligned-barriers=true assume-noalias=true' --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-defer-updates=aligned-epochs=true assume-noalias=true' --allow-unregistered-dialect | FileCheck %s --check-prefix=DEFAULT
 
-/* Barrier elision in --openshmem-defer-updates (elide-sync, default on).
+/* Barrier elision in --openshmem-defer-updates (elide-aligned-barriers, default
+ * off: another PE may match two adjacent barriers with two at different program
+ * points, so dropping one is only right if all PEs run the same sequence).
  * A barrier_all reached from an earlier barrier_all through stack-only code is
  * removed; one with a heap/global write, a call or communication in between stays.
  * (The elision runs in modules where the pass deferred something, hence p0.)
@@ -16,6 +19,12 @@ void p0(long *pred2, const long *col, long n, int np) {
 }
 
 /* P1: Graph500's level end: two pointer swaps between barriers -> one barrier left. */
+/* DEFAULT-LABEL: cir.func {{.*}}@p0(
+ * DEFAULT:       cir.call @shmemx_defer_flush()
+ * DEFAULT-LABEL: cir.func {{.*}}@p1(
+ * DEFAULT-COUNT-4: openshmem.barrier_all
+ * DEFAULT:       cir.return
+ */
 void p1(long **a, long **b) {
   long *pa = *a, *pb = *b;
   shmem_barrier_all();

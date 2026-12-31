@@ -1,4 +1,4 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-inspector-executor=pack=true --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem '--openshmem-inspector-executor=pack=true assume-noalias=true' --allow-unregistered-dialect | FileCheck %s
 
 /* Inspector-executor, PACK method (--openshmem-inspector-executor=pack=true).
  *

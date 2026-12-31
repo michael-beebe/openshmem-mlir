@@ -1,4 +1,4 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-inline-comm-helpers --openshmem-scalar-to-bulk=prove-independence=true --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-inline-comm-helpers '--openshmem-scalar-to-bulk=prove-independence=true assume-noalias=true' --allow-unregistered-dialect | FileCheck %s
 
 /* scalar-to-bulk dependence test (positive): read and write of the same array, same
  * rolling row, SAME element in the same iteration, read first; plus an

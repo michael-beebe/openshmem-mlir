@@ -1,12 +1,12 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-scalar-to-bulk --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-scalar-to-bulk=assume-noalias=true --allow-unregistered-dialect | FileCheck %s
 
 /* scalar-to-bulk: single, loop-invariant PE.
  *
  * The inner loop reads remote[i] one 2-byte element at a time, from a single PE
  * that is loop-invariant. The remote address is an affine function of the loop
  * induction variable (offset == i, stride 1). The loop does NOT write to the
- * remote array, and `restrict` guarantees out/remote do not alias, so the
- * gather is independent across iterations.
+ * remote array. ClangIR drops `restrict`, so that out and remote do not alias has
+ * to be asserted (assume-noalias); scalar-to-bulk-alias.c covers the default.
  *
  * BEFORE: one `openshmem.get` of nelems=1 INSIDE the loop body.
  * AFTER: exactly one `openshmem.get` whose nelems is the trip count,

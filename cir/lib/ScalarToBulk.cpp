@@ -61,8 +61,10 @@
 #include "mlir/Pass/Pass.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -86,6 +88,9 @@ using ::cir::CmpOpKind;
 using ::cir::ConditionOp;
 using ::cir::ConstantOp;
 using ::cir::ForOp;
+using ::cir::GetElementOp;
+using ::cir::GetGlobalOp;
+using ::cir::GetMemberOp;
 using ::cir::IfOp;
 using ::cir::IntAttr;
 using ::cir::IntType;
@@ -141,17 +146,48 @@ std::optional<int64_t> cirConstantInt(Value v) {
   return std::nullopt;
 }
 
-// The value stored to `allocaPtr` in `region`, if stored exactly once.
-Value storedOnceIn(Value allocaPtr, mlir::Region &region) {
-  Value res;
-  int cnt = 0;
-  region.walk([&](StoreOp st) {
-    if (st.getAddr() == allocaPtr) {
-      res = st.getValue();
-      ++cnt;
+// True if `slot` is a stack slot whose address never leaves the function's
+// plain loads and stores, so the StoreOps naming it are its only writers.
+bool slotIsPrivate(Value slot) {
+  if (!slot.getDefiningOp<AllocaOp>())
+    return false;
+  for (OpOperand &use : slot.getUses()) {
+    if (isa<LoadOp>(use.getOwner()))
+      continue;
+    auto st = dyn_cast<StoreOp>(use.getOwner());
+    if (!st || st.getValue() == slot)
+      return false;
+  }
+  return true;
+}
+
+// True if `store` has always run by the time `user` does, in the same pass
+// through their common block: only cir.scope may enclose the store there.
+bool storeReaches(Operation *store, Operation *user) {
+  for (Operation *s = store; s; s = s->getParentOp()) {
+    if (Operation *u = s->getBlock()->findAncestorOpInBlock(*user))
+      return s != u && s->isBeforeInBlock(u);
+    if (s->getParentOp()->getName().getStringRef() != "cir.scope")
+      return false;
+  }
+  return false;
+}
+
+// The value `ld` reads, if its slot is private and stored exactly once in
+// `region`, ahead of the load. (A load ahead of the store would see the
+// previous iteration's value.)
+Value storedOnceIn(LoadOp ld, mlir::Region &region) {
+  if (!slotIsPrivate(ld.getAddr()))
+    return {};
+  StoreOp only;
+  for (Operation *user : ld.getAddr().getUsers())
+    if (auto st = dyn_cast<StoreOp>(user);
+        st && region.isAncestor(st->getParentRegion())) {
+      if (only)
+        return {};
+      only = st;
     }
-  });
-  return cnt == 1 ? res : Value();
+  return only && storeReaches(only, ld) ? only.getValue() : Value();
 }
 
 // Resolve a pointer value to the underlying stack slot (cir.alloca), peeling
@@ -167,7 +203,7 @@ Value resolveToAlloca(Value v, mlir::Region &body) {
     if (v.getDefiningOp<AllocaOp>())
       return v;
     if (auto ld = v.getDefiningOp<LoadOp>()) {
-      Value sv = storedOnceIn(ld.getAddr(), body);
+      Value sv = storedOnceIn(ld, body);
       if (!sv)
         return {};
       v = sv;
@@ -183,15 +219,20 @@ Value resolveToAlloca(Value v, mlir::Region &body) {
 Value resolveScalar(Value v, mlir::Region &body, Value ivAlloca) {
   for (unsigned i = 0; i < 24; ++i) {
     v = stripCasts(v);
-    if (auto c =
-            v.getDefiningOp<::cir::CastOp>()) { // integral width/sign casts
+    if (auto c = v.getDefiningOp<::cir::CastOp>()) { // width/sign casts
+      // Not a truncation below 32 bits: that changes the value of an index.
+      auto to = dyn_cast<IntType>(c.getType());
+      auto from = dyn_cast<IntType>(c.getSrc().getType());
+      if (!to || !from ||
+          (to.getWidth() < from.getWidth() && to.getWidth() < 32))
+        return v;
       v = c.getSrc();
       continue;
     }
     auto ld = v.getDefiningOp<LoadOp>();
     if (!ld || ld.getAddr() == ivAlloca)
       return v;
-    Value sv = storedOnceIn(ld.getAddr(), body);
+    Value sv = storedOnceIn(ld, body);
     if (!sv)
       return v;
     v = sv;
@@ -199,10 +240,13 @@ Value resolveScalar(Value v, mlir::Region &body, Value ivAlloca) {
   return v;
 }
 
+static bool isAllocationCall(Operation *op);
+
 // Structural equality of two scalar values, resolving through single-store
-// scratch allocas (the -O0 / inlined-helper memory traffic). Confirms that the
-// `n` and `L` feeding `n%L` and `n/L` are the same, even when materialized by
-// two separately-inlined index helpers (distinct get_member/load SSA values).
+// scratch allocas (the -O0 / inlined-helper memory traffic). Two loads of one
+// address count as the same expression even if a store separates them, so this
+// answers "may these name the same object?", not "are these values equal?" --
+// use sameValue for that.
 bool sameSource(Value a, Value b, mlir::Region &body, Value ivAlloca,
                 unsigned depth = 0) {
   if (depth > 24)
@@ -212,7 +256,9 @@ bool sameSource(Value a, Value b, mlir::Region &body, Value ivAlloca,
   if (a == b)
     return true;
   Operation *da = a.getDefiningOp(), *db = b.getDefiningOp();
-  if (!da || !db || da->getName() != db->getName())
+  // Two allocations are two objects, even of the same size.
+  if (!da || !db || da->getName() != db->getName() || isa<AllocaOp>(da) ||
+      isAllocationCall(da))
     return false;
   if (da->getNumOperands() != db->getNumOperands() ||
       da->getNumResults() != 1 || db->getNumResults() != 1)
@@ -221,6 +267,340 @@ bool sameSource(Value a, Value b, mlir::Region &body, Value ivAlloca,
     return false;
   for (auto [x, y] : llvm::zip(da->getOperands(), db->getOperands()))
     if (!sameSource(x, y, body, ivAlloca, depth + 1))
+      return false;
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Memory model: which objects may two pointers address, and what does an op
+// touch?
+//===----------------------------------------------------------------------===//
+
+// The assume-noalias pass option, for the pass running on this thread: the
+// programmer asserts that pointers not derived from one another address
+// different objects, as if each were `restrict`. (ClangIR drops `restrict`, so
+// the passes cannot see it on the parameters themselves.)
+static thread_local bool assumeNoAliasFlag = false;
+struct AssumeNoAliasScope {
+  bool saved = assumeNoAliasFlag;
+  explicit AssumeNoAliasScope(bool on) { assumeNoAliasFlag = on; }
+  ~AssumeNoAliasScope() { assumeNoAliasFlag = saved; }
+};
+
+// True for a call that returns memory no other live pointer addresses.
+static bool isAllocationCall(Operation *op) {
+  StringRef n = op->getName().getStringRef();
+  if (n == "openshmem.malloc" || n == "openshmem.calloc" ||
+      n == "openshmem.align" || n == "openshmem.malloc_with_hints")
+    return true;
+  if (auto c = dyn_cast<::cir::CallOp>(op))
+    if (auto callee = c.getCallee()) {
+      static const llvm::StringSet<> names = {"malloc",        "calloc",
+                                              "aligned_alloc", "shmem_malloc",
+                                              "shmem_calloc",  "shmem_align"};
+      return names.contains(*callee);
+    }
+  return false;
+}
+
+// Follow a pointer back to where it comes from, through casts, address
+// arithmetic, and private slots the function stores exactly once. The result is
+// an identified object if its defining op is an alloca, a get_global or an
+// allocation; otherwise (parameter, pointer loaded from memory) it is opaque.
+static Value objectRoot(Value v) {
+  for (unsigned i = 0; v && i < 48; ++i) {
+    v = stripCasts(v);
+    if (auto c = v.getDefiningOp<::cir::CastOp>()) {
+      if (!isa<PointerType>(c.getSrc().getType()))
+        return v; // int -> pointer
+      v = c.getSrc();
+    } else if (auto ps = v.getDefiningOp<PtrStrideOp>()) {
+      v = ps.getBase();
+    } else if (auto e = v.getDefiningOp<GetElementOp>()) {
+      v = e.getBase();
+    } else if (auto m = v.getDefiningOp<GetMemberOp>()) {
+      v = m.getAddr();
+    } else if (auto ld = v.getDefiningOp<LoadOp>()) {
+      Value slot = ld.getAddr();
+      if (!slotIsPrivate(slot))
+        return v;
+      StoreOp only;
+      for (Operation *u : slot.getUsers())
+        if (auto st = dyn_cast<StoreOp>(u)) {
+          if (only)
+            return v;
+          only = st;
+        }
+      if (!only)
+        return v;
+      v = only.getValue();
+    } else {
+      return v;
+    }
+  }
+  return {};
+}
+
+static bool isIdentified(Value root) {
+  Operation *d = root ? root.getDefiningOp() : nullptr;
+  return d && (isa<AllocaOp, GetGlobalOp>(d) || isAllocationCall(d));
+}
+
+// True if some pointer to stack object `v` may be stored or passed away, so
+// that an opaque pointer could address it.
+static bool stackAddressEscapes(Value v, unsigned depth = 0) {
+  if (depth > 12)
+    return true;
+  for (OpOperand &use : v.getUses()) {
+    Operation *o = use.getOwner();
+    if (isa<LoadOp>(o) ||
+        (o->getDialect() && o->getDialect()->getNamespace() == "openshmem"))
+      continue;
+    if (auto st = dyn_cast<StoreOp>(o); st && st.getValue() != v)
+      continue;
+    if (isa<::cir::CastOp, PtrStrideOp, GetElementOp, GetMemberOp,
+            UnrealizedConversionCastOp>(o) &&
+        o->getNumResults() == 1) {
+      if (stackAddressEscapes(o->getResult(0), depth + 1))
+        return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+// May the objects `a` and `b` point into overlap? Only a proof says no: two
+// different identified objects, or a stack object against a symmetric one or
+// against a pointer that cannot have received its address. Everything else may
+// alias unless the programmer passed assume-noalias.
+static bool mayAlias(Value a, Value b, mlir::Region &body,
+                     bool bIsSymmetric = false) {
+  if (!a || !b)
+    return true;
+  if (sameSource(a, b, body, Value()))
+    return true;
+  Value ra = objectRoot(a), rb = objectRoot(b);
+  if (!ra || !rb)
+    return true;
+  if (sameSource(ra, rb, body, Value()))
+    return true;
+  bool ia = isIdentified(ra), ib = isIdentified(rb);
+  if (ia && ib) {
+    auto ga = ra.getDefiningOp<GetGlobalOp>(),
+         gb = rb.getDefiningOp<GetGlobalOp>();
+    return ga && gb && ga.getName() == gb.getName();
+  }
+  if (ra.getDefiningOp<AllocaOp>() &&
+      (bIsSymmetric || !stackAddressEscapes(ra)))
+    return false;
+  if (rb.getDefiningOp<AllocaOp>() && !stackAddressEscapes(rb))
+    return false;
+  return !assumeNoAliasFlag;
+}
+
+// Library routines known not to communicate or synchronize, and to touch only
+// memory reachable from their pointer arguments.
+static bool isKnownLibraryCall(StringRef name) {
+  static const llvm::StringSet<> names = {
+      // libm
+      "sqrt", "sqrtf", "cbrt", "fabs", "fabsf", "pow", "powf", "exp", "expf",
+      "exp2", "log", "logf", "log2", "log10", "sin", "sinf", "cos", "cosf",
+      "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "floor",
+      "floorf", "ceil", "ceilf", "round", "trunc", "fmod", "fmin", "fmax",
+      "hypot", "lround", "llround", "rint", "nearbyint", "fma",
+      // stdlib / string
+      "abs", "labs", "llabs", "malloc", "calloc", "realloc", "free", "memcpy",
+      "memmove", "memset", "memcmp", "strlen", "strcmp", "strncmp", "strcpy",
+      "strncpy", "atoi", "atol", "rand", "srand", "rand_r", "random", "srandom",
+      "drand48", "lrand48", "srand48",
+      // stdio
+      "printf", "fprintf", "sprintf", "snprintf", "puts", "putchar", "fputs",
+      "fputc", "fflush",
+      // timing, OpenMP queries
+      "clock", "time", "clock_gettime", "gettimeofday", "omp_get_wtime",
+      "omp_get_thread_num", "omp_get_num_threads", "omp_get_max_threads"};
+  return names.contains(name);
+}
+
+// The definition or declaration a direct call refers to, or null.
+static ::cir::FuncOp calleeOf(::cir::CallOp call) {
+  if (!call.getCallee())
+    return {};
+  return SymbolTable::lookupNearestSymbolFrom<::cir::FuncOp>(
+      call.getOperation(), call.getCalleeAttr());
+}
+
+// Collect the pointers `op` itself (not the ops nested in it) reads and writes
+// through. Returns false if it may touch memory that no such pointer names.
+static bool memoryTouched(Operation *op, llvm::SmallVectorImpl<Value> &reads,
+                          llvm::SmallVectorImpl<Value> &writes,
+                          unsigned depth = 0) {
+  if (auto ld = dyn_cast<LoadOp>(op)) {
+    reads.push_back(ld.getAddr());
+    return true;
+  }
+  if (auto st = dyn_cast<StoreOp>(op)) {
+    writes.push_back(st.getAddr());
+    return true;
+  }
+  StringRef n = op->getName().getStringRef();
+  if (n.starts_with("openshmem.")) {
+    if (isa<openshmem::GetOp, openshmem::PutOp, openshmem::GetNbiOp>(op)) {
+      writes.push_back(op->getOperand(0));
+      reads.push_back(op->getOperand(1));
+      return true;
+    }
+    return n == "openshmem.n_pes" || n == "openshmem.my_pe";
+  }
+  if (auto call = dyn_cast<::cir::CallOp>(op)) {
+    if (call.getSideEffect() == ::cir::SideEffect::Const)
+      return true;
+    auto f = calleeOf(call);
+    bool external = f && f.isDeclaration();
+    if (external && !isKnownLibraryCall(f.getName()))
+      return false;
+    if (!f || depth > 4)
+      return false;
+    if (!external) {
+      // A function of this module: fine if it only uses its own stack slots.
+      bool local = true;
+      f.walk([&](Operation *o) {
+        llvm::SmallVector<Value> r, w;
+        if (!local || o == f.getOperation())
+          return;
+        if (!memoryTouched(o, r, w, depth + 1))
+          local = false;
+        for (Value v : llvm::concat<Value>(r, w)) {
+          Value root = objectRoot(v);
+          if (!root || !root.getDefiningOp<AllocaOp>())
+            local = false;
+        }
+      });
+      return local;
+    }
+    for (Value a : call.getArgOperands())
+      if (isa<PointerType>(a.getType())) {
+        reads.push_back(a);
+        writes.push_back(a);
+      }
+    return true;
+  }
+  if (n == "cir.copy" || n.starts_with("cir.libc.mem") ||
+      n.starts_with("cir.memcpy") || n.starts_with("cir.memset")) {
+    for (Value a : op->getOperands())
+      if (isa<PointerType>(a.getType())) {
+        reads.push_back(a);
+        writes.push_back(a);
+      }
+    return true;
+  }
+  if (n == "cir.asm")
+    return false;
+  if (op->getNumRegions() || op->hasTrait<OpTrait::IsTerminator>() ||
+      isMemoryEffectFree(op))
+    return true;
+  // CIR ops without memory-effect annotations that only compute.
+  static const llvm::StringSet<> pureOps = {
+      "cir.alloca",     "cir.get_element", "cir.get_member",   "cir.ptr_diff",
+      "cir.ptr_stride", "cir.get_global",  "cir.cast",         "cir.const",
+      "cir.cmp",        "cir.binop",       "cir.unary",        "cir.shift",
+      "cir.select",     "cir.stack_save",  "cir.stack_restore"};
+  return pureOps.contains(n);
+}
+
+static bool isDirectSlot(Value ptr) {
+  return (bool)stripCasts(ptr).getDefiningOp<AllocaOp>();
+}
+
+static Value accessBase(Value ptr, mlir::Region &body);
+
+// True if anything in `region` may write (or, with `reads`, read) the object
+// `base` addresses. `symmetric`: the object is remotely accessible, so it is
+// never on a stack. Direct loads and stores of scalar stack slots are ignored:
+// callers track those with storedOnceIn.
+static bool regionTouches(mlir::Region &region, Value base, bool reads,
+                          bool symmetric, Operation *skip = nullptr) {
+  if (!base)
+    return true;
+  bool hit = false;
+  region.walk([&](Operation *op) {
+    if (hit || op == skip)
+      return;
+    llvm::SmallVector<Value> r, w;
+    if (!memoryTouched(op, r, w)) {
+      hit = true;
+      return;
+    }
+    for (Value ptr : reads ? r : w)
+      if (!isDirectSlot(ptr) &&
+          mayAlias(accessBase(ptr, region), base, region, symmetric))
+        hit = true;
+  });
+  return hit;
+}
+
+// True if something in `region` other than a plain store naming it may write
+// the stack slot `slot` (a get into &slot, a call given its address, a store
+// through a pointer to it).
+static bool slotWrittenIndirectly(mlir::Region &region, Value slot) {
+  if (slotIsPrivate(slot))
+    return false;
+  bool hit = false;
+  region.walk([&](Operation *op) {
+    llvm::SmallVector<Value> r, w;
+    if (hit)
+      return;
+    if (!memoryTouched(op, r, w)) {
+      hit = true;
+      return;
+    }
+    for (Value ptr : w)
+      if (!(isa<StoreOp>(op) && isDirectSlot(ptr)) &&
+          mayAlias(ptr, slot, region))
+        hit = true;
+  });
+  return hit;
+}
+
+// True if a load of `addr` gives the same value everywhere in `region`.
+static bool unwrittenIn(mlir::Region &region, Value addr) {
+  addr = stripCasts(addr);
+  if (addr.getDefiningOp<AllocaOp>())
+    return !isStoredIn(addr, region) && !slotWrittenIndirectly(region, addr);
+  return !regionTouches(region, accessBase(addr, region), /*reads=*/false,
+                        /*symmetric=*/false);
+}
+
+// True if `a` and `b` are proven to hold equal values within one iteration of
+// `body`: the same pure expression over memory `body` does not write.
+bool sameValue(Value a, Value b, mlir::Region &body, Value ivAlloca,
+               unsigned depth = 0) {
+  if (depth > 24)
+    return false;
+  a = resolveScalar(a, body, ivAlloca);
+  b = resolveScalar(b, body, ivAlloca);
+  if (a == b)
+    return true;
+  Operation *da = a.getDefiningOp(), *db = b.getDefiningOp();
+  if (!da || !db || da->getName() != db->getName() ||
+      da->getNumOperands() != db->getNumOperands() ||
+      da->getNumResults() != 1 || db->getNumResults() != 1 ||
+      da->getAttrDictionary() != db->getAttrDictionary())
+    return false;
+  if (auto ld = dyn_cast<LoadOp>(da)) {
+    if (!unwrittenIn(body, ld.getAddr()))
+      return false;
+  } else if (isa<AllocaOp>(da) || da->getNumRegions()) {
+    return false;
+  } else {
+    llvm::SmallVector<Value> r, w;
+    if (isa<::cir::CallOp>(da) || !memoryTouched(da, r, w) || !r.empty() ||
+        !w.empty())
+      return false;
+  }
+  for (auto [x, y] : llvm::zip(da->getOperands(), db->getOperands()))
+    if (!sameValue(x, y, body, ivAlloca, depth + 1))
       return false;
   return true;
 }
@@ -376,10 +756,11 @@ Value remat(Value v, OpBuilder &pre, Location loc, ForOp forOp,
   // the loop.
   if (auto ld = dyn_cast<LoadOp>(def)) {
     Value addr = ld.getAddr();
-    if (Value sv = storedOnceIn(addr, forOp.getBody()))
+    if (Value sv = storedOnceIn(ld, forOp.getBody()))
       if (Value r = remat(sv, pre, loc, forOp, depth + 1))
         return r;
-    if (isStoredIn(addr, forOp.getBody()) || isStoredIn(addr, forOp.getStep()))
+    if (!unwrittenIn(forOp.getBody(), addr) ||
+        isStoredIn(addr, forOp.getStep()))
       return {};
     Value newAddr = remat(addr, pre, loc, forOp, depth + 1);
     if (!newAddr)
@@ -421,12 +802,63 @@ struct LoopInfo {
   Type ivType;
 };
 
+// True if the step region is exactly `iv = iv + 1`: every element between the
+// bounds is visited once, in order, and nothing else happens.
+static bool stepIsIncrement(mlir::Region &step, Value ivAlloca) {
+  if (!step.hasOneBlock())
+    return false;
+  StoreOp store;
+  for (Operation &op : step.front()) {
+    if (auto st = dyn_cast<StoreOp>(op)) {
+      if (store || st.getAddr() != ivAlloca)
+        return false;
+      store = st;
+    } else if (!isa<LoadOp, ConstantOp, ::cir::UnaryOp, BinOp, ::cir::CastOp,
+                    YieldOp>(op)) {
+      return false;
+    }
+  }
+  if (!store)
+    return false;
+  unsigned ivWidth = 0;
+  if (auto t = dyn_cast<IntType>(store.getValue().getType()))
+    ivWidth = t.getWidth();
+  auto peel = [&](Value v) { // casts that cannot lose bits of the IV
+    while (auto c = v.getDefiningOp<::cir::CastOp>()) {
+      auto to = dyn_cast<IntType>(c.getType());
+      auto from = dyn_cast<IntType>(c.getSrc().getType());
+      if (!to || !from || to.getWidth() < ivWidth || from.getWidth() < ivWidth)
+        break;
+      v = c.getSrc();
+    }
+    return v;
+  };
+  auto isIv = [&](Value v) {
+    auto ld = peel(v).getDefiningOp<LoadOp>();
+    return ld && ld.getAddr() == ivAlloca;
+  };
+  auto isOne = [&](Value v) { return cirConstantInt(v) == 1; };
+  Value next = peel(store.getValue());
+  if (auto u = next.getDefiningOp<::cir::UnaryOp>())
+    return u.getKind() == ::cir::UnaryOpKind::Inc && isIv(u.getInput());
+  if (auto b = next.getDefiningOp<BinOp>())
+    return b.getKind() == BinOpKind::Add &&
+           ((isIv(b.getLhs()) && isOne(b.getRhs())) ||
+            (isOne(b.getLhs()) && isIv(b.getRhs())));
+  return false;
+}
+
 std::optional<LoopInfo> analyzeLoop(ForOp forOp) {
   mlir::Region &cond = forOp.getCond();
   if (!cond.hasOneBlock()) {
     stbDebug("analyzeLoop", "cond not one block");
     return std::nullopt;
   }
+  for (Operation &op : cond.front())
+    if (!isa<LoadOp, ConstantOp, CmpOp, ::cir::CastOp, ConditionOp>(op)) {
+      stbDebug("analyzeLoop", "cond does more than compare");
+      return std::nullopt;
+    }
   auto condTerm = dyn_cast<ConditionOp>(cond.front().getTerminator());
   if (!condTerm) {
     stbDebug("analyzeLoop", "no condition op");
@@ -453,25 +885,35 @@ std::optional<LoopInfo> analyzeLoop(ForOp forOp) {
     stbDebug("analyzeLoop", "iv/hi not loaded from alloca");
     return std::nullopt;
   }
-  if (!isStoredIn(ivAlloca, forOp.getStep()) ||
-      isStoredIn(ivAlloca, forOp.getBody())) {
-    stbDebug("analyzeLoop", "iv not stored in step / stored in body");
+  // Only the step may write the IV: its address must not be taken.
+  if (!slotIsPrivate(ivAlloca) || isStoredIn(ivAlloca, forOp.getBody())) {
+    stbDebug("analyzeLoop", "iv may be written in the body");
     return std::nullopt;
   }
-  if (isStoredIn(hiAlloca, forOp.getBody()) ||
-      isStoredIn(hiAlloca, forOp.getStep())) {
-    stbDebug("analyzeLoop", "hi stored in body/step");
+  if (!stepIsIncrement(forOp.getStep(), ivAlloca)) {
+    stbDebug("analyzeLoop", "step is not iv = iv + 1");
+    return std::nullopt;
+  }
+  if (hiAlloca == ivAlloca || !hiAlloca.getDefiningOp<AllocaOp>() ||
+      !unwrittenIn(forOp.getBody(), hiAlloca)) {
+    stbDebug("analyzeLoop", "upper bound may change in the loop");
     return std::nullopt;
   }
 
+  // The last store to the IV ahead of the loop, if it is unconditional.
   Value lo;
-  Block *parent = forOp->getBlock();
-  for (Operation &op : *parent) {
+  for (Operation &op : *forOp->getBlock()) {
     if (&op == forOp.getOperation())
       break;
-    if (auto st = dyn_cast<StoreOp>(&op))
+    if (auto st = dyn_cast<StoreOp>(&op)) {
       if (st.getAddr() == ivAlloca)
         lo = st.getValue();
+    } else {
+      op.walk([&](StoreOp st) {
+        if (st.getAddr() == ivAlloca)
+          lo = {};
+      });
+    }
   }
   if (!lo) {
     stbDebug("analyzeLoop", "no lo store before loop");
@@ -615,12 +1057,12 @@ bool provablyDisjointRows(const Candidate &a, const Candidate &b,
   auto rb = rollingRow(b.rowTerm, body, ivAlloca);
   if (!ra || !rb || ra->M != rb->M)
     return false;
-  if (!sameSource(ra->idx, rb->idx, body, ivAlloca))
+  if (!sameValue(ra->idx, rb->idx, body, ivAlloca))
     return false;
   // row stride == strip-mine block size (so the per-PE local index n%L < L
   // bounds each access within its own row)
-  if (!sameSource(ra->L, a.origL, body, ivAlloca) ||
-      !sameSource(rb->L, b.origL, body, ivAlloca))
+  if (!sameValue(ra->L, a.origL, body, ivAlloca) ||
+      !sameValue(rb->L, b.origL, body, ivAlloca))
     return false;
   int64_t M = ra->M;
   int64_t d = ((ra->c - rb->c) % M + M) % M;
@@ -639,26 +1081,19 @@ static bool declineLoop(const char *pass, const char *why) {
 }
 
 // True if `f` (a function defined in this module) may communicate or
-// synchronize: it contains an OpenSHMEM-dialect op, an unconverted shmem_*
-// call, an indirect call, or (transitively, depth-limited) a call to such a
-// function.
+// synchronize: it contains an OpenSHMEM-dialect op, an indirect call, a call to
+// an external function not known to be harmless, or (transitively,
+// depth-limited) a call to such a function.
 static bool funcMayCommunicate(::cir::FuncOp f, unsigned depth = 0);
 static bool callMayCommunicate(::cir::CallOp call, unsigned depth) {
-  auto callee = call.getCallee();
-  if (!callee)
-    return true; // indirect call: unknown target
-  StringRef name = *callee;
-  if (name.starts_with("shmem") || name.starts_with("_shmem") ||
-      name.starts_with("start_pes") || name.starts_with("lgp_") ||
-      name.starts_with("MPI_"))
-    return true;
-  auto f = SymbolTable::lookupNearestSymbolFrom<::cir::FuncOp>(
-      call.getOperation(), call.getCalleeAttr());
+  auto f = calleeOf(call);
   if (!f)
-    return true;
-  if (f.isDeclaration())
-    return false; // external library routine (libc, libm, omp_*): no SHMEM
-  return funcMayCommunicate(f, depth + 1);
+    return true; // indirect call or unknown symbol
+  if (!f.isDeclaration())
+    return funcMayCommunicate(f, depth + 1);
+  // Declared only: its body is in another file and may well synchronize.
+  return call.getSideEffect() != ::cir::SideEffect::Const &&
+         !isKnownLibraryCall(f.getName());
 }
 static bool funcMayCommunicate(::cir::FuncOp f, unsigned depth) {
   if (depth > 6)
@@ -749,7 +1184,7 @@ static Value accessBase(Value ptr, mlir::Region &body) {
       continue;
     }
     if (auto ld = v.getDefiningOp<LoadOp>()) {
-      Value sv = storedOnceIn(ld.getAddr(), body);
+      Value sv = storedOnceIn(ld, body);
       if (!sv)
         return v; // a pointer loaded from memory: that load is the base
       v = sv;
@@ -768,7 +1203,7 @@ static std::optional<int64_t> constDiff(Value a, Value b, mlir::Region &body,
     return std::nullopt;
   a = resolveScalar(a, body, ivAlloca);
   b = resolveScalar(b, body, ivAlloca);
-  if (sameSource(a, b, body, ivAlloca))
+  if (sameValue(a, b, body, ivAlloca))
     return 0;
   auto ka = constIntOf(a, body, ivAlloca), kb = constIntOf(b, body, ivAlloca);
   if (ka && kb)
@@ -828,14 +1263,14 @@ bool distanceProvesNoFlow(const Candidate &r, const Candidate &w,
   if (r.stripMine != w.stripMine || r.affine.stride != w.affine.stride)
     return false;
   if (r.stripMine) {
-    if (!sameSource(r.origL, w.origL, body, ivAlloca))
+    if (!sameValue(r.origL, w.origL, body, ivAlloca))
       return false;
-  } else if (!sameSource(r.pe, w.pe, body, ivAlloca)) {
+  } else if (!sameValue(r.pe, w.pe, body, ivAlloca)) {
     return false;
   }
   if ((bool)r.rowTerm != (bool)w.rowTerm)
     return false;
-  if (r.rowTerm && !sameSource(r.rowTerm, w.rowTerm, body, ivAlloca))
+  if (r.rowTerm && !sameValue(r.rowTerm, w.rowTerm, body, ivAlloca))
     return false;
   auto d = constDiff(r.globalIdx, w.globalIdx, body, ivAlloca);
   if (!d)
@@ -851,8 +1286,8 @@ bool distanceProvesNoFlow(const Candidate &r, const Candidate &w,
 // Every remote or local access in the loop that could touch the same memory as
 // a candidate. Candidates themselves are included (cand != null) so pairs can
 // be tested exactly; anything else (a conditional, nested or non-affine
-// get/put, a plain store or a call through a pointer to a candidate's array) is
-// opaque and conflicts with any candidate on the same base.
+// get/put, a plain load or store, a call) is opaque and conflicts with any
+// candidate whose array it may touch.
 struct Access {
   Operation *op;
   bool write;
@@ -860,34 +1295,9 @@ struct Access {
   const Candidate *cand;
 };
 
-// True if the loop body may write the object `base` addresses: a plain store
-// through it, a put to it, or a call that receives a pointer into it.
-static bool loopWritesBase(ForOp forOp, Value base) {
-  mlir::Region &body = forOp.getBody();
-  if (!base)
-    return true;
-  bool writes = false;
-  body.walk([&](Operation *op) {
-    auto hits = [&](Value ptr) {
-      Value b = accessBase(ptr, body);
-      return !b || sameSource(b, base, body, Value());
-    };
-    if (auto st = dyn_cast<StoreOp>(op)) {
-      // Stores into a stack slot are scratch, never the remote object.
-      if (!stripCasts(st.getAddr()).getDefiningOp<AllocaOp>() &&
-          hits(st.getAddr()))
-        writes = true;
-    } else if (auto p = dyn_cast<openshmem::PutOp>(op)) {
-      if (hits(p.getDest()))
-        writes = true;
-    } else if (auto call = dyn_cast<::cir::CallOp>(op)) {
-      for (Value a : call.getArgOperands())
-        if (isa<PointerType>(a.getType()) &&
-            !stripCasts(a).getDefiningOp<AllocaOp>() && hits(a))
-          writes = true;
-    }
-  });
-  return writes;
+// True if the loop body may write the object `base` addresses.
+static bool loopWritesBase(ForOp forOp, Value base, bool symmetric) {
+  return regionTouches(forOp.getBody(), base, /*reads=*/false, symmetric);
 }
 
 // Backward slice, inside the loop body, of the values an issue loop needs to
@@ -937,7 +1347,12 @@ static bool addressSlice(ForOp forOp, llvm::ArrayRef<Value> roots,
         });
         if (stored && !inBody(slot) && !llvm::is_contained(outerSlots, addr))
           outerSlots.push_back(addr);
-      } else if (loopWritesBase(forOp, accessBase(ld.getAddr(), body))) {
+        if (slotWrittenIndirectly(body, addr))
+          return declineLoop(
+              "inspector-executor(pack)",
+              "address slice depends on a value the loop fetches");
+      } else if (loopWritesBase(forOp, accessBase(ld.getAddr(), body),
+                                /*symmetric=*/false)) {
         return declineLoop("inspector-executor(pack)",
                            "address slice reads memory the loop writes");
       }
@@ -986,31 +1401,21 @@ collectAccesses(ForOp forOp, llvm::ArrayRef<Candidate> plans) {
     return nullptr;
   };
   forOp.getBody().walk([&](Operation *op) {
-    if (auto g = dyn_cast<openshmem::GetOp>(op))
-      acc.push_back({op, false, accessBase(g.getSource(), body), candOf(op)});
-    else if (auto p = dyn_cast<openshmem::PutOp>(op))
-      acc.push_back({op, true, accessBase(p.getDest(), body), candOf(op)});
-  });
-  // Plain stores and calls that reach a candidate's array through a pointer.
-  auto touchesCandidate = [&](Value ptr) -> Value {
-    Value b = accessBase(ptr, body);
-    if (!b)
-      return {};
-    for (const Candidate &c : plans)
-      if (sameSource(b, accessBase(c.origBase, body), body, Value()))
-        return b;
-    return {};
-  };
-  forOp.getBody().walk([&](Operation *op) {
-    if (auto st = dyn_cast<StoreOp>(op)) {
-      if (Value b = touchesCandidate(st.getAddr()))
-        acc.push_back({op, true, b, nullptr});
-    } else if (auto call = dyn_cast<::cir::CallOp>(op)) {
-      for (Value a : call.getArgOperands())
-        if (isa<PointerType>(a.getType()))
-          if (Value b = touchesCandidate(a))
-            acc.push_back({op, true, b, nullptr});
+    llvm::SmallVector<Value> reads, writes;
+    if (!memoryTouched(op, reads, writes)) {
+      acc.push_back({op, true, Value(), nullptr}); // may touch anything
+      return;
     }
+    const Candidate *cand = candOf(op);
+    auto add = [&](Value ptr, bool write) {
+      // Direct accesses of a stack slot are scratch, never a remote object.
+      if (!isDirectSlot(ptr))
+        acc.push_back({op, write, accessBase(ptr, body), cand});
+    };
+    for (Value ptr : reads)
+      add(ptr, false);
+    for (Value ptr : writes)
+      add(ptr, true);
   });
   return acc;
 }
@@ -1108,7 +1513,7 @@ std::optional<Candidate> analyzeOp(Operation *op, const LoopInfo &info,
       continue;
     }
     if (auto ld = rem.getDefiningOp<LoadOp>()) {
-      Value sv = storedOnceIn(ld.getAddr(), forOp.getBody());
+      Value sv = storedOnceIn(ld, forOp.getBody());
       if (!sv)
         break;
       rem = sv;
@@ -1173,14 +1578,13 @@ std::optional<Candidate> analyzeOp(Operation *op, const LoopInfo &info,
 
   // strip-mine:  idx == n % L  and  pe stored as  n / L  (same n, same L).
   Value affineInput;
-  Value peAlloca = loadedFromAlloca(c.pe);
   auto [remN, remL] = binopOf(idx, BinOpKind::Rem);
-  if (remN && peAlloca) {
-    Value peStored = storedOnceIn(peAlloca, body);
-    if (peStored) {
+  auto peLoad = stripCasts(c.pe).getDefiningOp<LoadOp>();
+  if (remN && peLoad) {
+    if (Value peStored = storedOnceIn(peLoad, body)) {
       auto [divN, divL] = binopOf(peStored, BinOpKind::Div);
-      if (divN && sameSource(remN, divN, body, info.ivAlloca) &&
-          sameSource(remL, divL, body, info.ivAlloca)) {
+      if (divN && sameValue(remN, divN, body, info.ivAlloca) &&
+          sameValue(remL, divL, body, info.ivAlloca)) {
         c.stripMine = true;
         affineInput = remN;
         c.origL =
@@ -1351,7 +1755,13 @@ apply(Candidate &c, ForOp forOp, const LoopInfo &info, bool nbiGather = false) {
                          c.affine.offset);
   };
   Value e0 = endpoint(info.lo);
-  Value e1 = endpoint(hi);
+  // The last iteration is hi for `<=` but hi-1 for `<`; with a negative stride
+  // it is the one that gives pmin.
+  Value last = info.inclusive ? hi
+                              : BinOp::create(pre, loc, info.ivType,
+                                              BinOpKind::Sub, hi, one)
+                                    .getResult();
+  Value e1 = endpoint(last);
   Value pmin = SelectOp::create(
       pre, loc, info.ivType,
       CmpOp::create(pre, loc, boolTy, CmpOpKind::lt, e0, e1), e0, e1);
@@ -1372,12 +1782,9 @@ apply(Candidate &c, ForOp forOp, const LoopInfo &info, bool nbiGather = false) {
                    YieldOp::create(tb, l);
                  });
 
-  // Rewrite in-loop scalar accesses to use buf[(stride*i + offset) - pmin].
-  // Recompute from a fresh IV load at each site so it always dominates the use,
-  // bitcasting to the access's pointer type (the scalar may differ in
-  // signedness from the remote element type, e.g. codon_t u16 vs sequence s16).
+  // The element's slot, buf[(stride*i + offset) - pmin], from a fresh IV load.
   MLIRContext *ctx = forOp.getContext();
-  auto bufElemPtr = [&](OpBuilder &lb, Location l, Type wantPtrTy) -> Value {
+  auto bufElemPtr = [&](OpBuilder &lb, Location l) -> Value {
     Value i = LoadOp::create(lb, l, info.ivAlloca);
     Value n =
         c.affine.stride == 1
@@ -1388,36 +1795,30 @@ apply(Candidate &c, ForOp forOp, const LoopInfo &info, bool nbiGather = false) {
     if (c.affine.offset)
       n = BinOp::create(lb, l, info.ivType, BinOpKind::Add, n, c.affine.offset);
     Value pos = BinOp::create(lb, l, info.ivType, BinOpKind::Sub, n, pmin);
-    Value p = PtrStrideOp::create(lb, l, c.cirPtrTy, buf, pos);
-    if (wantPtrTy && p.getType() != wantPtrTy)
-      p = ::cir::CastOp::create(
-          lb, l, wantPtrTy,
-          ::cir::CastKindAttr::get(ctx, ::cir::CastKind::bitcast), p);
-    return p;
+    return PtrStrideOp::create(lb, l, c.cirPtrTy, buf, pos);
   };
+  // The scalar, viewed as one remote element (its own type may differ in
+  // signedness, or be an array the op transfers the first element of).
+  auto scalarPtr = [&](OpBuilder &lb, Location l) -> Value {
+    if (c.scalarAlloca.getType() == c.cirPtrTy)
+      return c.scalarAlloca;
+    return ::cir::CastOp::create(
+        lb, l, c.cirPtrTy,
+        ::cir::CastKindAttr::get(ctx, ::cir::CastKind::bitcast),
+        c.scalarAlloca);
+  };
+  // Copy between the scalar and its buffer slot AT the original op, leaving
+  // every other access to the scalar alone. The loop may modify a fetched value
+  // (SSCA1's `G += W`), store the scalar several times before a put, or read it
+  // afterwards; all of those must keep working on the scalar itself.
+  OpBuilder at(c.op);
+  Location al = c.op->getLoc();
   if (c.dir == Dir::Get) {
-    // Initialize the destination scalar from the gathered buffer AT the get
-    // site (replacing the per-element get). Storing into the scalar — rather
-    // than redirecting its loads to the buffer — is essential when the scalar
-    // is also MODIFIED in the loop (e.g. SSCA1's `G += W`): the in-place update
-    // must see the gathered value, and later reads must see the update, not the
-    // buffer.
-    OpBuilder gb(c.op);
-    Location gl = c.op->getLoc();
-    Value ptr = bufElemPtr(gb, gl, c.scalarAlloca.getType());
-    Value v = LoadOp::create(gb, gl, ptr);
-    StoreOp::create(gb, gl, v, c.scalarAlloca);
+    Value v = LoadOp::create(at, al, bufElemPtr(at, al));
+    StoreOp::create(at, al, v, scalarPtr(at, al));
   } else {
-    llvm::SmallVector<StoreOp> stores;
-    forOp.getBody().walk([&](StoreOp st) {
-      if (st.getAddr() == c.scalarAlloca)
-        stores.push_back(st);
-    });
-    for (StoreOp st : stores) {
-      OpBuilder lb(st);
-      st.getAddrMutable().assign(
-          bufElemPtr(lb, st.getLoc(), st.getAddr().getType()));
-    }
+    Value v = LoadOp::create(at, al, scalarPtr(at, al));
+    StoreOp::create(at, al, v, bufElemPtr(at, al));
     OpBuilder post(forOp->getNextNode() ? forOp->getNextNode() : forOp);
     post.setInsertionPointAfter(forOp);
     postOp = IfOp::create(post, loc, nonEmpty, /*withElseRegion=*/false,
@@ -1482,12 +1883,11 @@ bool vectorizeLoop(ForOp forOp, bool assumeIndependent, bool nonblockingGather,
   // Dependence legality. Gathering a read before the loop / scattering a write
   // after it is safe only if no access in the loop orders against it through
   // memory. The conflict set is EVERY access in the loop that may touch the
-  // same array (bases compared structurally; distinct base expressions are
-  // assumed not to alias, as with C restrict): all gets and puts at any depth
-  // -- conditional, nested and non-affine ones included -- plus plain stores
-  // and calls that reach the array through a pointer. A candidate conflicts
-  // with any other access on its base where at least one side writes. By
-  // default every such conflict declines. prove-independence discharges a
+  // same array (mayAlias: different arrays only if proven, or asserted with
+  // assume-noalias): all gets and puts at any depth -- conditional, nested and
+  // non-affine ones included -- plus plain loads, stores and calls. A candidate
+  // conflicts with any other access on its base where at least one side writes.
+  // By default every such conflict declines. prove-independence discharges a
   // conflict between two candidates when it is PROVEN harmless: rolling-buffer
   // rows that never coincide (provablyDisjointRows), or, for a read/write pair
   // on the same row and PE map, an exact constant-distance test showing no
@@ -1518,9 +1918,8 @@ bool vectorizeLoop(ForOp forOp, bool assumeIndependent, bool nonblockingGather,
           continue;
         if (!(a.write || c.dir == Dir::Put))
           continue; // two reads never conflict
-        bool sameArray =
-            !a.base || !cb || sameSource(a.base, cb, body, info.ivAlloca);
-        if (sameArray && !pairSafe(c, a)) {
+        if (mayAlias(a.base, cb, body, /*bIsSymmetric=*/true) &&
+            !pairSafe(c, a)) {
           conflict = true;
           if (legalityDebug())
             llvm::errs() << "scalar-to-bulk: declined " << c.op->getName()
@@ -1607,7 +2006,69 @@ bool vectorizeLoop(ForOp forOp, bool assumeIndependent, bool nonblockingGather,
 // gets -> n_pes bulk block transfers. Sound & bit-identical iff the remote
 // table is read-only in the loop and there is no synchronization inside the
 // loop.
-bool ieGather(ForOp forOp) {
+//
+// The original loop reads only the elements the index names, while the mirror
+// reads whole blocks, so two things must be known that the loop does not show:
+//   * how much of the table is there. The extent must be visible (a global
+//   array
+//     or a constant-size allocation), and at most that many elements are read
+//     per PE. Otherwise the caller falls back to Pack.
+//   * that a mirror is affordable. The mirror is used only if it fits in
+//     `maxBytes`; otherwise, and for an empty loop, the original loop runs.
+
+// Number of `elem`s known to exist at `base`, if it is the start of a global
+// array or of a constant-size allocation.
+static std::optional<int64_t> knownExtent(Value base, IntType elem) {
+  Value v = base;
+  for (unsigned i = 0; i < 24; ++i) { // objectRoot, but offset 0 only
+    Value next = stripCasts(v);
+    if (auto c = next.getDefiningOp<::cir::CastOp>();
+        c && isa<PointerType>(c.getSrc().getType()))
+      next = c.getSrc();
+    else if (auto e = next.getDefiningOp<GetElementOp>();
+             e && cirConstantInt(e.getIndex()) == 0)
+      next = e.getBase();
+    else if (auto ld = next.getDefiningOp<LoadOp>()) {
+      Value root = objectRoot(ld);
+      StoreOp only;
+      if (root != ld.getResult())
+        for (Operation *u : ld.getAddr().getUsers())
+          if (auto st = dyn_cast<StoreOp>(u))
+            only = st; // objectRoot saw exactly one
+      if (!only)
+        return std::nullopt;
+      next = only.getValue();
+    }
+    if (next == v)
+      break;
+    v = next;
+  }
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  if (isa<GetGlobalOp>(def)) {
+    Type t = cast<PointerType>(v.getType()).getPointee();
+    int64_t n = 1;
+    while (auto a = dyn_cast<::cir::ArrayType>(t)) {
+      n *= a.getSize();
+      t = a.getElementType();
+    }
+    auto it = dyn_cast<IntType>(t);
+    if (!it || it.getWidth() != elem.getWidth() || n < 1)
+      return std::nullopt;
+    return n;
+  }
+  if (!isAllocationCall(def) ||
+      def->getName().getStringRef() != "openshmem.malloc")
+    return std::nullopt;
+  auto bytes = constIntOf(def->getOperand(0), *def->getParentRegion(), Value());
+  int64_t esz = elem.getWidth() / 8;
+  if (!bytes || esz < 1 || *bytes < esz)
+    return std::nullopt;
+  return *bytes / esz;
+}
+
+bool ieGather(ForOp forOp, int64_t maxBytes) {
   auto infoOpt = analyzeLoop(forOp);
   if (!infoOpt)
     return false;
@@ -1654,7 +2115,7 @@ bool ieGather(ForOp forOp) {
   if (!loopIsSyncFree(forOp, /*allowGet=*/true, /*allowPut=*/false,
                       "inspector-executor(bulk)"))
     return false;
-  if (loopWritesBase(forOp, accessBase(remote, body)))
+  if (loopWritesBase(forOp, accessBase(remote, body), /*symmetric=*/true))
     return declineLoop("inspector-executor(bulk)",
                        "remote table written in loop");
   auto cirPtrTy = dyn_cast<PointerType>(stride.getBase().getType());
@@ -1680,8 +2141,8 @@ bool ieGather(ForOp forOp) {
   auto [divN, divL] = binopOf(peV, BinOpKind::Div);
   if (!remN || !remL || !divN || !divL)
     return false;
-  if (!sameSource(remN, divN, body, info.ivAlloca) ||
-      !sameSource(remL, divL, body, info.ivAlloca))
+  if (!sameValue(remN, divN, body, info.ivAlloca) ||
+      !sameValue(remL, divL, body, info.ivAlloca))
     return false;
 
   // Differentiator vs scalar-to-bulk: g must be DATA-DEPENDENT — a
@@ -1705,81 +2166,107 @@ bool ieGather(ForOp forOp) {
   if (!Linv || !tableBase)
     return false;
 
-  // ---- Communication phase (before the loop): mirror the whole table ----
+  auto extent = knownExtent(stride.getBase(), cirElemTy);
+  if (!extent)
+    return declineLoop("inspector-executor(bulk)",
+                       "readable extent of the table is not known");
+
+  // All sizes in 64 bits: n_pes * L must not wrap.
   MLIRContext *ctx = forOp.getContext();
-  Type ivTy = info.ivType;
   auto boolTy = BoolType::get(ctx);
   auto s32 = IntType::get(ctx, 32, /*isSigned=*/true);
-  auto one = [&](OpBuilder &b, Location l) {
-    return ConstantOp::create(b, l, IntAttr::get(ivTy, 1));
+  auto s64 = IntType::get(ctx, 64, /*isSigned=*/true);
+  auto toS64 = [&](OpBuilder &b, Location l, Value v) -> Value {
+    if (v.getType() == s64)
+      return v;
+    return ::cir::CastOp::create(
+        b, l, s64, ::cir::CastKindAttr::get(ctx, ::cir::CastKind::integral), v);
   };
-  Value npRaw = openshmem::NPesOp::create(pre, loc, s32);
-  Value np = (Type)s32 == ivTy
-                 ? npRaw
-                 : ::cir::CastOp::create(
-                       pre, loc, ivTy,
-                       ::cir::CastKindAttr::get(ctx, ::cir::CastKind::integral),
-                       npRaw);
-  Value total = BinOp::create(pre, loc, ivTy, BinOpKind::Mul, np, Linv);
-  Value mirror =
-      AllocaOp::create(pre, loc, cirPtrTy, cirElemTy, "shmem_ie_mirror",
-                       pre.getI64IntegerAttr((cirElemTy.getWidth() + 7) / 8),
-                       /*dynAllocSize=*/total);
-  Value pAlloca = AllocaOp::create(
-      pre, loc, PointerType::get(ctx, ivTy), ivTy, "shmem_ie_pe",
-      pre.getI64IntegerAttr((cirElemTy.getWidth() + 7) / 8));
-  StoreOp::create(pre, loc, ConstantOp::create(pre, loc, IntAttr::get(ivTy, 0)),
+  auto k64 = [&](OpBuilder &b, Location l, int64_t v) -> Value {
+    return ConstantOp::create(b, l, IntAttr::get(s64, v));
+  };
+  auto cmp = [&](OpBuilder &b, Location l, CmpOpKind k, Value x, Value y) {
+    return CmpOp::create(b, l, boolTy, k, x, y).getResult();
+  };
+  const int64_t esz = (cirElemTy.getWidth() + 7) / 8;
+  Value np = toS64(pre, loc, openshmem::NPesOp::create(pre, loc, s32));
+  Value L = toS64(pre, loc, Linv);
+  Value limit = BinOp::create(pre, loc, s64, BinOpKind::Div,
+                              k64(pre, loc, maxBytes / esz), np);
+  Value hi = LoadOp::create(pre, loc, info.hiAlloca);
+  Value f = ConstantOp::create(pre, loc, ::cir::BoolAttr::get(ctx, false));
+  // useMirror = loop not empty && 0 < L && L <= limit
+  Value useMirror = cmp(
+      pre, loc, info.inclusive ? CmpOpKind::le : CmpOpKind::lt, info.lo, hi);
+  for (Value c : {cmp(pre, loc, CmpOpKind::gt, L, k64(pre, loc, 0)),
+                  cmp(pre, loc, CmpOpKind::le, L, limit)})
+    useMirror = SelectOp::create(pre, loc, boolTy, useMirror, c, f);
+
+  ForOp mirrored;
+  IRMapping map;
+  auto vers = IfOp::create(
+      pre, loc, useMirror, /*withElseRegion=*/true,
+      [&](OpBuilder &tb, Location l) {
+        // ---- Communication phase: one bulk get per PE ----
+        auto u8Ptr =
+            PointerType::get(ctx, IntType::get(ctx, 8, /*isSigned=*/false));
+        Value tok = StackSaveOp::create(tb, l, u8Ptr);
+        Value total = BinOp::create(tb, l, s64, BinOpKind::Mul, np, L);
+        Value mirror =
+            AllocaOp::create(tb, l, cirPtrTy, cirElemTy, "shmem_ie_mirror",
+                             tb.getI64IntegerAttr(esz),
+                             /*dynAllocSize=*/total);
+        // Never read past the table: in-range accesses are below its extent.
+        Value ext = k64(tb, l, *extent);
+        Value blk = SelectOp::create(tb, l, s64,
+                                     cmp(tb, l, CmpOpKind::lt, L, ext), L, ext);
+        Value pAlloca =
+            AllocaOp::create(tb, l, PointerType::get(ctx, s64), s64,
+                             "shmem_ie_pe", tb.getI64IntegerAttr(8));
+        StoreOp::create(tb, l, k64(tb, l, 0), pAlloca);
+        ForOp::create(
+            tb, l,
+            [&](OpBuilder &bb, Location l) {
+              Value p = LoadOp::create(bb, l, pAlloca);
+              ConditionOp::create(bb, l, cmp(bb, l, CmpOpKind::lt, p, np));
+            },
+            [&](OpBuilder &bb, Location l) {
+              Value p = LoadOp::create(bb, l, pAlloca);
+              Value pL = BinOp::create(bb, l, s64, BinOpKind::Mul, p, L);
+              Value dst = PtrStrideOp::create(bb, l, cirPtrTy, mirror, pL);
+              openshmem::GetOp::create(bb, l, toSymMemRef(bb, l, dst, elemTy),
+                                       toSymMemRef(bb, l, tableBase, elemTy),
+                                       toIndex(bb, l, blk), peToI32(bb, l, p));
+              YieldOp::create(bb, l);
+            },
+            [&](OpBuilder &bb, Location l) {
+              Value p = LoadOp::create(bb, l, pAlloca);
+              StoreOp::create(
+                  bb, l,
+                  BinOp::create(bb, l, s64, BinOpKind::Add, p, k64(bb, l, 1)),
                   pAlloca);
-  ForOp::create(
-      pre, loc,
-      [&](OpBuilder &bb, Location l) {
-        Value p = LoadOp::create(bb, l, pAlloca);
-        ConditionOp::create(bb, l,
-                            CmpOp::create(bb, l, boolTy, CmpOpKind::lt, p, np));
-      },
-      [&](OpBuilder &bb, Location l) {
-        Value p = LoadOp::create(bb, l, pAlloca);
-        Value pL = BinOp::create(bb, l, ivTy, BinOpKind::Mul, p, Linv);
-        Value dst = PtrStrideOp::create(bb, l, cirPtrTy, mirror, pL);
-        openshmem::GetOp::create(bb, l, toSymMemRef(bb, l, dst, elemTy),
-                                 toSymMemRef(bb, l, tableBase, elemTy),
-                                 toIndex(bb, l, Linv), peToI32(bb, l, p));
-        YieldOp::create(bb, l);
-      },
-      [&](OpBuilder &bb, Location l) {
-        Value p = LoadOp::create(bb, l, pAlloca);
-        StoreOp::create(
-            bb, l, BinOp::create(bb, l, ivTy, BinOpKind::Add, p, one(bb, l)),
-            pAlloca);
-        YieldOp::create(bb, l);
-      });
+              YieldOp::create(bb, l);
+            });
 
-  // ---- Executor: rewrite the in-loop per-element get to a local mirror load
-  // ---- `gVal` is the global index and dominates the get; mirror[g] holds
-  // table[g] (block p starts at mirror[p*L]).  Store into the same scalar the
-  // get wrote.
-  {
-    OpBuilder gb(theGet);
-    Location gl = theGet.getLoc();
-    Value melem = PtrStrideOp::create(gb, gl, cirPtrTy, mirror, gVal);
-    Value ptr = melem;
-    if (ptr.getType() != scalarAlloca.getType())
-      ptr = ::cir::CastOp::create(
-          gb, gl, scalarAlloca.getType(),
-          ::cir::CastKindAttr::get(ctx, ::cir::CastKind::bitcast), melem);
-    Value v = LoadOp::create(gb, gl, ptr);
-    StoreOp::create(gb, gl, v, scalarAlloca);
-  }
-  theGet.erase();
-
-  // Bracket the dynamically-sized mirror with stack_save/restore so a nested
-  // (re-entered) loop reclaims it each outer iteration.
-  auto u8Ptr = PointerType::get(ctx, IntType::get(ctx, 8, /*isSigned=*/false));
-  OpBuilder sb(mirror.getDefiningOp());
-  Value tok = StackSaveOp::create(sb, loc, u8Ptr);
-  OpBuilder rb(forOp);
-  rb.setInsertionPointAfter(forOp);
-  StackRestoreOp::create(rb, loc, tok);
+        // ---- Executor: table[g % L] on PE g / L is mirror[g] ----
+        mirrored = cast<ForOp>(tb.clone(*forOp.getOperation(), map));
+        Operation *get = map.lookup(theGet.getOperation());
+        OpBuilder gb(get);
+        Value melem = PtrStrideOp::create(gb, l, cirPtrTy, mirror,
+                                          map.lookupOrDefault(gVal));
+        Value to = map.lookupOrDefault(scalarAlloca);
+        if (to.getType() != cirPtrTy)
+          to = ::cir::CastOp::create(
+              gb, l, cirPtrTy,
+              ::cir::CastKindAttr::get(ctx, ::cir::CastKind::bitcast), to);
+        StoreOp::create(gb, l, LoadOp::create(gb, l, melem), to);
+        get->erase();
+        StackRestoreOp::create(tb, l, tok);
+        YieldOp::create(tb, l);
+      },
+      [&](OpBuilder &eb, Location l) { YieldOp::create(eb, l); });
+  // ---- Otherwise the original loop, untouched ----
+  forOp->moveBefore(vers.getElseRegion().front().getTerminator());
   return true;
 }
 
@@ -1863,7 +2350,8 @@ bool iePackGather(ForOp forOp) {
   if (!loopIsSyncFree(forOp, /*allowGet=*/true, /*allowPut=*/false,
                       "inspector-executor(pack)"))
     return false;
-  if (loopWritesBase(forOp, accessBase(theGet.getSource(), body)))
+  if (loopWritesBase(forOp, accessBase(theGet.getSource(), body),
+                     /*symmetric=*/true))
     return declineLoop("inspector-executor(pack)",
                        "remote table written in loop");
 
@@ -2056,7 +2544,7 @@ bool ieBucketGather(ForOp forOp, bool collective) {
   if (!baseIn || !isa<PointerType>(baseIn.getType()))
     return declineLoop("inspector-executor(bucket)",
                        "no base object for the remote address");
-  if (loopWritesBase(forOp, baseIn))
+  if (loopWritesBase(forOp, baseIn, /*symmetric=*/true))
     return declineLoop("inspector-executor(bucket)",
                        "remote table written in loop");
   llvm::SmallPtrSet<Operation *, 32> sliceOrig;
@@ -2254,10 +2742,18 @@ bool coalesceBlockLoop(ForOp forOp) {
     Value l = isa<openshmem::GetOp>(op)
                   ? cast<openshmem::GetOp>(op).getDest()
                   : cast<openshmem::PutOp>(op).getSource();
-    if (loopWritesBase(forOp, accessBase(r, body)))
-      return declineLoop("block-coalesce", "remote block written in loop");
-    if (loopWritesBase(forOp, accessBase(l, body)))
-      return declineLoop("block-coalesce", "local block written in loop");
+    bool isGet = isa<openshmem::GetOp>(op);
+    Value rb = accessBase(r, body), lb = accessBase(l, body);
+    if (mayAlias(lb, rb, body, /*bIsSymmetric=*/true))
+      return declineLoop("block-coalesce", "source and target may overlap");
+    auto touched = [&](Value base, bool reads, bool symmetric) {
+      return regionTouches(body, base, reads, symmetric, /*skip=*/op);
+    };
+    if (touched(rb, false, true) || (!isGet && touched(rb, true, true)))
+      return declineLoop("block-coalesce", "remote block accessed in loop");
+    // A hoisted get overwrites blocks the loop may not have read yet.
+    if (touched(lb, false, false) || (isGet && touched(lb, true, false)))
+      return declineLoop("block-coalesce", "local block accessed in loop");
   }
 
   Dir dir;
@@ -2311,46 +2807,59 @@ bool coalesceBlockLoop(ForOp forOp) {
   if (!baseR || !peV || (localContig && !baseL))
     return false;
 
-  auto konst = [&](int64_t v) {
-    return ConstantOp::create(pre, loc, IntAttr::get(info.ivType, v));
+  // Trip count, then every size and offset in 64 bits: count * C can overflow
+  // the loop counter's type. An empty loop transfers nothing.
+  MLIRContext *ctx = forOp.getContext();
+  auto s64 = IntType::get(ctx, 64, /*isSigned=*/true);
+  auto toS64 = [&](OpBuilder &b, Value v) -> Value {
+    if (v.getType() == s64)
+      return v;
+    return ::cir::CastOp::create(
+        b, loc, s64, ::cir::CastKindAttr::get(ctx, ::cir::CastKind::integral),
+        v);
+  };
+  auto k64 = [&](OpBuilder &b, int64_t v) -> Value {
+    return ConstantOp::create(b, loc, IntAttr::get(s64, v));
+  };
+  auto bin = [&](OpBuilder &b, BinOpKind k, Value x, Value y) -> Value {
+    return BinOp::create(b, loc, s64, k, x, y);
   };
   Value hi = LoadOp::create(pre, loc, info.hiAlloca);
-  Value count =
-      BinOp::create(pre, loc, info.ivType, BinOpKind::Sub, hi, info.lo);
+  Value nonEmpty = CmpOp::create(pre, loc, BoolType::get(ctx),
+                                 info.inclusive ? CmpOpKind::le : CmpOpKind::lt,
+                                 info.lo, hi);
+  Value lo64 = toS64(pre, info.lo);
+  Value trips = bin(pre, BinOpKind::Sub, toS64(pre, hi), lo64);
   if (info.inclusive)
-    count =
-        BinOp::create(pre, loc, info.ivType, BinOpKind::Add, count, konst(1));
-  Value Cc = konst(C);
-  Value nAggElems =
-      BinOp::create(pre, loc, info.ivType, BinOpKind::Mul, count, Cc);
-  Value idxLo =
-      BinOp::create(pre, loc, info.ivType, BinOpKind::Mul, info.lo, Cc);
-  Value startR = PtrStrideOp::create(pre, loc, cirPtrTy, baseR, idxLo);
+    trips = bin(pre, BinOpKind::Add, trips, k64(pre, 1));
+  Value count = SelectOp::create(pre, loc, s64, nonEmpty, trips, k64(pre, 0));
+  Value nAgg = bin(pre, BinOpKind::Mul, count, k64(pre, C));
+  Value idxLo = bin(pre, BinOpKind::Mul, lo64, k64(pre, C));
 
-  // The transfer count feeds the openshmem op's `index` nelems, which lowers to
-  // the i64 argument of shmem_*mem. If nAgg is narrower than 64 bits (e.g.
-  // tmLQCD's `int` loop counters), sign-extend to a 64-bit CIR int first so the
-  // cir->index->i64 chain round-trips and reconcile-unrealized-casts erases it.
-  Value nAgg = nAggElems;
-  if (auto it = dyn_cast<IntType>(info.ivType); it && it.getWidth() < 64) {
-    auto i64cir = IntType::get(pre.getContext(), 64, /*isSigned=*/true);
-    nAgg = ::cir::CastOp::create(
-        pre, loc, i64cir,
-        ::cir::CastKindAttr::get(pre.getContext(), ::cir::CastKind::integral),
-        nAggElems);
-  }
+  // One transfer of the whole region, skipped when the loop is empty.
+  auto transfer = [&](OpBuilder &b, Value localBase, bool offsetLocal) {
+    return IfOp::create(
+        b, loc, nonEmpty, /*withElseRegion=*/false,
+        [&](OpBuilder &tb, Location l) {
+          Value startR = PtrStrideOp::create(tb, l, cirPtrTy, baseR, idxLo);
+          Value startL = offsetLocal ? PtrStrideOp::create(tb, l, cirPtrTy,
+                                                           localBase, idxLo)
+                                           .getResult()
+                                     : localBase;
+          Value r = toSymMemRef(tb, l, startR, elemTy);
+          Value loc = toSymMemRef(tb, l, startL, elemTy);
+          Value n = toIndex(tb, l, nAgg), p = peToI32(tb, l, peV);
+          if (dir == Dir::Get)
+            openshmem::GetOp::create(tb, l, loc, r, n, p);
+          else
+            openshmem::PutOp::create(tb, l, r, loc, n, p);
+          YieldOp::create(tb, l);
+        });
+  };
 
   if (localContig) {
     // Direct collapse: one bulk transfer, source region is also contiguous.
-    Value startL = PtrStrideOp::create(pre, loc, cirPtrTy, baseL, idxLo);
-    if (dir == Dir::Get)
-      openshmem::GetOp::create(pre, loc, toSymMemRef(pre, loc, startL, elemTy),
-                               toSymMemRef(pre, loc, startR, elemTy),
-                               toIndex(pre, loc, nAgg), peToI32(pre, loc, peV));
-    else
-      openshmem::PutOp::create(pre, loc, toSymMemRef(pre, loc, startR, elemTy),
-                               toSymMemRef(pre, loc, startL, elemTy),
-                               toIndex(pre, loc, nAgg), peToI32(pre, loc, peV));
+    transfer(pre, baseL, /*offsetLocal=*/true);
     op->erase();
     return true;
   }
@@ -2359,26 +2868,24 @@ bool coalesceBlockLoop(ForOp forOp) {
   // elements; the existing loop is repurposed to gather each scattered C-block
   // into it (buf[remoteIdx - idxLo .. +C] = source-block), then ONE bulk put of
   // the whole buffer to the contiguous remote region runs after the loop. This
-  // is exactly the pack-then-send the code's MPI path does by hand.
-  MLIRContext *ctx = forOp.getContext();
+  // is exactly the pack-then-send the code's MPI path does by hand. The stack
+  // is saved before the buffer is allocated, so the restore releases it.
+  auto u8Ptr = PointerType::get(ctx, IntType::get(ctx, 8, /*isSigned=*/false));
+  Value tok = StackSaveOp::create(pre, loc, u8Ptr);
   Value buf =
       AllocaOp::create(pre, loc, cirPtrTy, cirElemTy, "shmem_agg_buf",
                        pre.getI64IntegerAttr((cirElemTy.getWidth() + 7) / 8),
-                       /*dynAllocSize=*/nAggElems);
-  auto u8Ptr = PointerType::get(ctx, IntType::get(ctx, 8, /*isSigned=*/false));
-  Value tok = StackSaveOp::create(pre, loc, u8Ptr);
+                       /*dynAllocSize=*/nAgg);
 
   // In-loop gather: at the put site, copy the C-element source block into the
   // buffer at position (remoteIdx - idxLo). C is a compile-time constant, so
   // unroll the copy (no inner loop needed).
   OpBuilder ib(op);
-  Value bufPos = BinOp::create(ib, loc, info.ivType, BinOpKind::Sub,
-                               sr.getStride(), idxLo);
+  Value bufPos = bin(ib, BinOpKind::Sub, toS64(ib, sr.getStride()), idxLo);
   for (int64_t j = 0; j < C; ++j) {
-    Value jc = ConstantOp::create(ib, loc, IntAttr::get(info.ivType, j));
-    Value dPos =
-        BinOp::create(ib, loc, info.ivType, BinOpKind::Add, bufPos, jc);
-    Value bufE = PtrStrideOp::create(ib, loc, cirPtrTy, buf, dPos);
+    Value jc = k64(ib, j);
+    Value bufE = PtrStrideOp::create(ib, loc, cirPtrTy, buf,
+                                     bin(ib, BinOpKind::Add, bufPos, jc));
     Value srcE = PtrStrideOp::create(ib, loc, cirPtrTy, sl, jc);
     Value v = LoadOp::create(ib, loc, srcE);
     StoreOp::create(ib, loc, v, bufE);
@@ -2387,19 +2894,48 @@ bool coalesceBlockLoop(ForOp forOp) {
 
   OpBuilder post(forOp);
   post.setInsertionPointAfter(forOp);
-  openshmem::PutOp::create(post, loc, toSymMemRef(post, loc, startR, elemTy),
-                           toSymMemRef(post, loc, buf, elemTy),
-                           toIndex(post, loc, nAgg), peToI32(post, loc, peV));
+  transfer(post, buf, /*offsetLocal=*/false);
   StackRestoreOp::create(post, loc, tok);
   return true;
+}
+
+// The loops the aggregation passes look at, innermost included. `array[i]` on a
+// real array is a cir.get_element; rewrite it, in loops that communicate, to
+// the equivalent decayed pointer plus cir.ptr_stride that pointer indexing
+// produces, so the matchers need to know only one form.
+static llvm::SmallVector<ForOp> collectLoops(mlir::ModuleOp module) {
+  llvm::SmallVector<ForOp> loops;
+  llvm::SetVector<GetElementOp> elements;
+  module.walk([&](ForOp f) {
+    loops.push_back(f);
+    bool communicates = f.walk([](Operation *op) {
+                           return isa<openshmem::GetOp, openshmem::PutOp>(op)
+                                      ? WalkResult::interrupt()
+                                      : WalkResult::advance();
+                         }).wasInterrupted();
+    if (communicates)
+      f.walk([&](GetElementOp e) { elements.insert(e); });
+  });
+  for (GetElementOp e : elements) {
+    OpBuilder b(e);
+    Value first = ::cir::CastOp::create(
+        b, e.getLoc(), e.getType(),
+        ::cir::CastKindAttr::get(b.getContext(),
+                                 ::cir::CastKind::array_to_ptrdecay),
+        e.getBase());
+    Value elem =
+        PtrStrideOp::create(b, e.getLoc(), e.getType(), first, e.getIndex());
+    e.replaceAllUsesWith(elem);
+    e.erase();
+  }
+  return loops;
 }
 
 struct ScalarToBulkPass : public impl::ScalarToBulkBase<ScalarToBulkPass> {
   using impl::ScalarToBulkBase<ScalarToBulkPass>::ScalarToBulkBase;
   void runOnOperation() override {
-    llvm::SmallVector<ForOp> loops;
-    getOperation().walk([&](ForOp f) { loops.push_back(f); });
-    for (ForOp f : loops) {
+    AssumeNoAliasScope noalias(assumeNoAlias);
+    for (ForOp f : collectLoops(getOperation())) {
       if (coalesceBlockLoop(
               f)) // naive fixed-size-block halo → one bulk transfer
         continue;
@@ -2414,12 +2950,12 @@ struct InspectorExecutorPass
   using impl::InspectorExecutorBase<
       InspectorExecutorPass>::InspectorExecutorBase;
   void runOnOperation() override {
-    llvm::SmallVector<ForOp> loops;
-    getOperation().walk([&](ForOp f) { loops.push_back(f); });
-    for (ForOp f : loops)
-      (void)(bucket ? ieBucketGather(f, collective)
-             : pack ? iePackGather(f)
-                    : ieGather(f));
+    AssumeNoAliasScope noalias(assumeNoAlias);
+    for (ForOp f : collectLoops(getOperation()))
+      if (bucket)
+        (void)ieBucketGather(f, collective);
+      else if (pack || !ieGather(f, maxMirrorBytes))
+        (void)iePackGather(f);
   }
 };
 
@@ -2494,18 +3030,16 @@ static bool deferEpochLegal(Operation *X, mlir::Region &R,
   // One operation per target object, so all deferred updates to it commute.
   for (const DeferSite &a : sites)
     for (const DeferSite &b : sites)
-      if (a.rtName != b.rtName && sameSource(a.base, b.base, R, Value()))
-        return declineEpoch("two different update operations on one object");
+      if (a.rtName != b.rtName && mayAlias(a.base, b.base, R))
+        return declineEpoch(
+            "two different update operations may hit one object");
   auto touchesTarget = [&](Value ptr) {
-    if (stripCasts(ptr).getDefiningOp<AllocaOp>())
+    if (isDirectSlot(ptr))
       return false; // a stack slot is never a symmetric target
     Value b = accessBase(ptr, R);
-    if (!b)
-      return true; // unknown: may be a target
-    for (const DeferSite &s : sites)
-      if (sameSource(b, s.base, R, Value()))
-        return true;
-    return false;
+    return llvm::any_of(sites, [&](const DeferSite &s) {
+      return mayAlias(b, s.base, R, /*bIsSymmetric=*/true);
+    });
   };
   const char *why = nullptr;
   X->walk([&](Operation *op) {
@@ -2536,21 +3070,14 @@ static bool deferEpochLegal(Operation *X, mlir::Region &R,
         why = "epoch contains a call that may communicate or synchronize";
         return;
       }
-      for (Value a : c.getArgOperands())
-        if (isa<PointerType>(a.getType()) && touchesTarget(a))
-          why = "a call in the epoch may access an update target";
-      return;
     }
-    if (auto ld = dyn_cast<LoadOp>(op)) {
-      if (touchesTarget(ld.getAddr()))
-        why = "the epoch reads an update target";
-      return;
-    }
-    if (auto st = dyn_cast<StoreOp>(op)) {
-      if (touchesTarget(st.getAddr()))
-        why = "the epoch writes an update target";
-      return;
-    }
+    llvm::SmallVector<Value> reads, writes;
+    if (!memoryTouched(op, reads, writes))
+      why = "the epoch may access an update target";
+    else if (llvm::any_of(reads, touchesTarget))
+      why = "the epoch may read an update target";
+    else if (llvm::any_of(writes, touchesTarget))
+      why = "the epoch may write an update target";
   });
   if (why)
     return declineEpoch(why);
@@ -2596,7 +3123,7 @@ static Value peel64(Value v, mlir::Region &R) {
       return v;
     }
     if (auto ld = v.getDefiningOp<LoadOp>()) {
-      Value sv = storedOnceIn(ld.getAddr(), R);
+      Value sv = storedOnceIn(ld, R);
       if (!sv)
         return v;
       v = sv;
@@ -2618,7 +3145,7 @@ static bool strideOf(Value t, mlir::Region &R, Value &base, Value &idx) {
       return true;
     }
     if (auto ld = v.getDefiningOp<LoadOp>()) {
-      Value sv = storedOnceIn(ld.getAddr(), R);
+      Value sv = storedOnceIn(ld, R);
       if (!sv)
         return false;
       v = sv;
@@ -2829,9 +3356,11 @@ static bool stackOnly(Operation *op) {
 }
 
 // A barrier_all whose block, going back, reaches another barrier_all through
-// stack-only code is redundant: every PE has already met at the earlier
-// barrier, and nothing since then is observable by another PE. (E.g. Graph500
-// swaps two local pointers between pairs of barriers.)
+// stack-only code is redundant IF every PE runs the two together: they have all
+// met at the earlier barrier, and nothing since then is observable by another
+// PE. (E.g. Graph500 swaps two local pointers between pairs of barriers.) If
+// some PE runs a different sequence of barriers, dropping one here unbalances
+// them, so this needs the elide-aligned-barriers assertion.
 static unsigned elideRedundantBarriers(mlir::ModuleOp module) {
   llvm::SmallVector<Operation *> dead;
   module.walk([&](openshmem::BarrierAllOp bar) {
@@ -3023,9 +3552,10 @@ static unsigned deferUpdates(mlir::ModuleOp module, StringRef spec,
 struct DeferUpdatesPass : public impl::DeferUpdatesBase<DeferUpdatesPass> {
   using impl::DeferUpdatesBase<DeferUpdatesPass>::DeferUpdatesBase;
   void runOnOperation() override {
+    AssumeNoAliasScope noalias(assumeNoAlias);
     if (deferUpdates(getOperation(), updates, alignedEpochs, fusePairs,
                      elideSync) &&
-        elideSync)
+        elideAlignedBarriers)
       (void)elideRedundantBarriers(getOperation());
   }
 };

@@ -1,4 +1,4 @@
-// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-inspector-executor --allow-unregistered-dialect | FileCheck %s
+// RUN: %cir_stage | shmem-mlir-opt --convert-cir-to-openshmem --openshmem-inspector-executor=assume-noalias=true --allow-unregistered-dialect | FileCheck %s
 
 /* Inspector-executor, Bulk method: irregular gather.
  *
@@ -16,15 +16,59 @@
  * gather is read-only (`remote`/`index` unwritten in the loop).
  *
  * The default Bulk method mirrors every PE's block with one bulk get per PE
- * and rewrites the per-element get into a local mirror load.
+ * and rewrites the per-element get into a local mirror load. The original loop
+ * touches only the elements `index` names, so Bulk must know how much of the
+ * table is there to read: `table` is a global array of 8. The pointer version
+ * falls back to Pack.
  */
 #include <shmem.h>
+static long table[8];
 
-void run_index_gather(long *restrict out, long *restrict remote,
-                const long *restrict index, long n, long local_len) {
+void run_index_gather(long *restrict out, const long *restrict index, long n,
+                      long local_len) {
   for (long i = 0; i < n; i++) {
     long g = index[i];             /* data-dependent global index */
     long pe = g / local_len;       /* => different PE every iteration */
+    long local = g % local_len;
+    long v;
+    shmem_long_get(&v, &table[local], 1, pe);
+    out[i] = v;
+  }
+}
+
+/* CHECK-LABEL: cir.func {{.*}}@run_index_gather
+ *   The mirror is used only if the loop is not empty and np * L fits; the block
+ *   read from each PE is min(L, 8) elements.
+ * CHECK: %[[NP:.*]] = openshmem.n_pes
+ * CHECK: %[[HI:.*]] = cir.load
+ * CHECK: cir.cmp(lt, %{{.*}}, %[[HI]])
+ * CHECK: cir.cmp(gt
+ * CHECK: cir.cmp(le
+ * CHECK: cir.select
+ * CHECK-NEXT: %[[USE:.*]] = cir.select
+ * CHECK-NEXT: cir.if %[[USE]] {
+ * CHECK-NEXT: %[[TOK:.*]] = cir.stack_save
+ * CHECK: %[[TOTAL:.*]] = cir.binop(mul, {{.*}}) : !s64i
+ * CHECK-NEXT: cir.alloca {{.*}}%[[TOTAL]] : !s64i, ["shmem_ie_mirror"]
+ * CHECK-NEXT: %[[EXT:.*]] = cir.const #cir.int<8>
+ * CHECK: %[[BLK:.*]] = cir.select if %{{.*}} then %{{.*}} else %[[EXT]]
+ * CHECK: cir.for
+ * CHECK: %[[N:.*]] = builtin.unrealized_conversion_cast %[[BLK]] : !s64i to index
+ * CHECK: openshmem.get({{.*}}, %[[N]], {{.*}})
+ * CHECK: cir.for
+ * CHECK-NOT: openshmem.get
+ * CHECK: cir.stack_restore %[[TOK]]
+ *   Otherwise the original loop, with its one-element get.
+ * CHECK-NEXT: } else {
+ * CHECK: cir.for
+ * CHECK: openshmem.get
+ */
+
+void run_unknown_extent(long *restrict out, long *restrict remote,
+                        const long *restrict index, long n, long local_len) {
+  for (long i = 0; i < n; i++) {
+    long g = index[i];
+    long pe = g / local_len;
     long local = g % local_len;
     long v;
     shmem_long_get(&v, &remote[local], 1, pe);
@@ -32,16 +76,7 @@ void run_index_gather(long *restrict out, long *restrict remote,
   }
 }
 
-/* CHECK-LABEL: cir.func {{.*}}@run_index_gather
- *   Inspector-executor: n_pes + a mirror alloca + a per-PE gather loop holding
- *   ONE bulk get; the per-element get in the executor loop is replaced by a
- *   local mirror load (only the single bulk get survives), bracketed by
- *   stack_save/stack_restore.
- * CHECK: openshmem.n_pes
- * CHECK: cir.stack_save
- * CHECK: cir.alloca {{.*}}"shmem_ie_mirror"
- * CHECK: cir.for
- * CHECK: openshmem.get
- * CHECK-NOT: openshmem.get
- * CHECK: cir.stack_restore
+/* CHECK-LABEL: cir.func {{.*}}@run_unknown_extent
+ * CHECK-NOT: "shmem_ie_mirror"
+ * CHECK: "shmem_ie_cache"
  */
