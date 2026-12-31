@@ -1,6 +1,10 @@
 add_mlir_library(MLIROpenSHMEMTransforms
-  # TODO: add passes here
+  AtomicFusion.cpp
+  MessageAggregation.cpp
+  NPesConstant.cpp
   Passes.cpp
+  RemoteUpdateCombining.cpp
+  SyncMinimization.cpp
 
   DEPENDS
   MLIROpenSHMEMTransformsIncGen
