@@ -67,8 +67,28 @@ Type getSymmetricMemRefElementType(Value symmetricMemRef) {
 // OpenSHMEM function naming utilities
 //===----------------------------------------------------------------------===//
 
+std::string getBitwiseTypeName(Type type) {
+  if (type.isInteger(8))
+    return "uchar";
+  if (type.isInteger(16))
+    return "ushort";
+  if (type.isInteger(32))
+    return "uint";
+  if (type.isInteger(64))
+    return "ulong";
+  return "";
+}
+
 std::string getTypedFunctionName(StringRef baseName, Type elementType) {
   std::string funcName = "shmem_";
+
+  // Bitwise atomics exist only for unsigned and fixed-width types: there is no
+  // shmem_int_atomic_or.
+  if (baseName.contains("atomic_") &&
+      (baseName.contains("_and") || baseName.contains("_or") ||
+       baseName.contains("_xor")))
+    if (std::string t = getBitwiseTypeName(elementType); !t.empty())
+      return funcName + t + "_" + baseName.str();
 
   // Map MLIR types to OpenSHMEM type names (not sizes!)
   // These must match the actual function names in the OpenSHMEM library
